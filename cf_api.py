@@ -6,6 +6,7 @@ input, load or save data, and render HTML. This module keeps the first two
 and proposes the endpoints a JavaScript app would call instead.
 
     python cf_api.py page.cfm
+    python cf_api.py page.cfm --stdout
     python cf_api.py page.cfm --json
 """
 
@@ -34,6 +35,25 @@ _FILE_PREFIX = re.compile(
     re.I,
 )
 _MODE_PARAMS = {"action", "mode", "cmd", "op", "do", "submit", "button", "btn", "search", "save"}
+_DISPATCHERS = {
+    "action", "mode", "cmd", "op", "do", "event", "command", "task",
+    "func", "method", "operation", "act",
+}
+_WRITE_ACTIONS = {
+    "delete": "DELETE",
+    "remove": "DELETE",
+    "destroy": "DELETE",
+    "purge": "DELETE",
+    "update": "PUT",
+    "save": "SAVE",
+    "add": "POST",
+    "create": "POST",
+    "insert": "POST",
+    "new": "POST",
+    "copy": "POST",
+    "clone": "POST",
+}
+_CMP_OP = r"(?:==|(?:\beq\b|\bequal\b|\bis\b(?!\s+not)))"
 _SKIP_INPUT_TYPES = {"submit", "button", "image", "reset"}
 _PAIRED = {"cfquery", "cffunction", "cfscript"}
 _SQL_TYPES = {
@@ -165,6 +185,237 @@ def _is_submit_guard(raw):
     if re.search(r"cgi\s*\.\s*request_method", text, re.I):
         return bool(re.search(r"\bpost\b", text, re.I))
     return bool(_SUBMIT_GUARD.search(text))
+
+
+def _command_verb(name):
+    words = [part.lower() for part in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name or "")]
+    if words and words[0] in {"btn", "button", "cmd", "do", "action"}:
+        words = words[1:]
+    if words and words[-1] in {"btn", "button"}:
+        words = words[:-1]
+    if words and words[0] in _WRITE_ACTIONS:
+        return words[0]
+    flat = re.sub(r"[^a-z]", "", (name or "").lower())
+    flat = re.sub(r"^(btn|button|cmd|do)", "", flat)
+    flat = re.sub(r"(btn|button)$", "", flat)
+    for verb in sorted(_WRITE_ACTIONS, key=len, reverse=True):
+        if flat == verb:
+            return verb
+    return ""
+
+
+def _collect_aliases(text):
+    aliases = {}
+    pattern = re.compile(
+        r"(?<![\w.])([A-Za-z_][\w]*)\s*=\s*(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)",
+        re.I,
+    )
+    for match in pattern.finditer(text or ""):
+        local, scope, var = match.group(1), match.group(2).lower(), match.group(3)
+        if var.lower() in _DISPATCHERS or local.lower() in _DISPATCHERS:
+            aliases[local.lower()] = (scope, var)
+    return aliases
+
+
+_READ_ACTION_VALUES = {
+    "view", "list", "show", "get", "search", "display", "index",
+    "detail", "read", "edit", "preview", "print",
+}
+
+
+def _actions_in_condition(raw, aliases):
+    text = raw or ""
+    found = []
+    seen = set()
+
+    def add(scope, name, value, kind):
+        value = (value or "").strip()
+        if not value or "#" in value:
+            return
+        if kind == "equals":
+            name_command = bool(_command_verb(name))
+            value_command = value.lower() in _WRITE_ACTIONS or bool(_command_verb(value))
+            if name_command and not value_command and name.lower() not in _DISPATCHERS:
+                kind = "presence"
+                value = name
+            elif name.lower() not in _DISPATCHERS and not name_command and not value_command:
+                return
+        elif not _command_verb(name) or name.lower() in {"submit", "button", "fieldnames", "search"}:
+            return
+        key = (scope, name.lower(), value.lower(), kind)
+        if key in seen:
+            return
+        seen.add(key)
+        found.append({"scope": scope, "name": name, "value": value, "kind": kind})
+
+    def picked(match, start):
+        for group in match.group(start, start + 1, start + 2):
+            if group is not None:
+                return group
+        return ""
+
+    value_pat = r"(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z_][\w]*))"
+    scoped = re.compile(
+        rf"\b(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)\]?\s*{_CMP_OP}\s*{value_pat}",
+        re.I | re.S,
+    )
+    for match in scoped.finditer(text):
+        add(match.group(1).lower(), match.group(2), picked(match, 3), "equals")
+    flipped = re.compile(
+        rf"{value_pat}\s*{_CMP_OP}\s*\b(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)",
+        re.I | re.S,
+    )
+    for match in flipped.finditer(text):
+        add(match.group(4).lower(), match.group(5), picked(match, 1), "equals")
+    alias_pat = re.compile(
+        rf"(?<![\w.])([A-Za-z_][\w]*)\s*{_CMP_OP}\s*{value_pat}",
+        re.I | re.S,
+    )
+    for match in alias_pat.finditer(text):
+        local = match.group(1).lower()
+        if local not in aliases or local in {"url", "form"}:
+            continue
+        scope, name = aliases[local]
+        add(scope, name, picked(match, 2), "equals")
+    presence = re.compile(
+        r"(?:isDefined|structKeyExists)\s*\(\s*"
+        r"(?:['\"](form|url)\.([A-Za-z_][\w]*)['\"]|(form|url)\s*,\s*['\"]([A-Za-z_][\w]*)['\"])",
+        re.I,
+    )
+    for match in presence.finditer(text):
+        scope = (match.group(1) or match.group(3)).lower()
+        name = match.group(2) or match.group(4)
+        add(scope, name, name, "presence")
+    for match in re.finditer(r"\blen\s*\(\s*(url|form)\s*\.\s*([A-Za-z_][\w]*)\s*\)", text, re.I):
+        add(match.group(1).lower(), match.group(2), match.group(2), "presence")
+    for match in re.finditer(r"\b(url|form)\s*\.\s*([A-Za-z_][\w]*)\b", text, re.I):
+        add(match.group(1).lower(), match.group(2), match.group(2), "presence")
+    return found
+
+
+def _switch_subject(expr, aliases):
+    match = re.search(r"\b(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)", expr or "", re.I)
+    if match:
+        scope, name = match.group(1).lower(), match.group(2)
+        if name.lower() in _DISPATCHERS or _command_verb(name):
+            return scope, name
+    match = re.search(r"(?<![\w.])([A-Za-z_][\w]*)", expr or "")
+    if match and match.group(1).lower() in aliases:
+        return aliases[match.group(1).lower()]
+    return None
+
+
+def _action_method(action, has_id):
+    if action.get("kind") == "presence":
+        verb = _command_verb(action.get("name", ""))
+        if not verb:
+            return ""
+    else:
+        value = (action.get("value") or "").strip()
+        low = value.lower()
+        verb = low if low in _WRITE_ACTIONS else _command_verb(value)
+        if not verb and (action.get("name") or "").lower() in _DISPATCHERS:
+            if not value or low in _READ_ACTION_VALUES:
+                return ""
+            return "POST"
+    if not verb or verb not in _WRITE_ACTIONS:
+        return ""
+    method = _WRITE_ACTIONS[verb]
+    if method == "SAVE":
+        return "PUT" if has_id else "POST"
+    return method
+
+
+def _one_trigger(action):
+    source = "{}.{}".format(action["scope"], action["name"])
+    if action.get("kind") == "presence":
+        when = "{} is submitted".format(source)
+    else:
+        when = "{} is {}".format(source, action["value"])
+    return {"source": source, "value": action["value"], "when": when}
+
+
+def _trigger_list(actions):
+    found = []
+    seen = set()
+    for action in actions or []:
+        trigger = _one_trigger(action)
+        if trigger["when"] in seen:
+            continue
+        seen.add(trigger["when"])
+        found.append(trigger)
+    return found
+
+
+def _trigger_phrase(actions):
+    return " or ".join(trigger["when"] for trigger in _trigger_list(actions))
+
+
+def _with_trigger(summary, actions):
+    phrase = _trigger_phrase(actions)
+    if not phrase:
+        return summary
+    text = summary[:-1] if summary.endswith(".") else summary
+    if " when " in text:
+        text = text.split(" when ")[0]
+    return "{} when {}.".format(text, phrase)
+
+
+def _read_wrapped(text, index, open_ch, close_ch):
+    if index >= len(text) or text[index] != open_ch:
+        return None, index
+    depth = 0
+    start = index
+    quote = None
+    while index < len(text):
+        ch = text[index]
+        if quote:
+            if ch == quote:
+                quote = None
+            index += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[start:index + 1], index + 1
+        index += 1
+    return text[start:], len(text)
+
+
+def _script_action_blocks(body, aliases):
+    blocks = []
+    for match in re.finditer(r"\bif\s*\(", body or "", re.I):
+        cond, after = _read_wrapped(body, match.end() - 1, "(", ")")
+        if not cond:
+            continue
+        after = _skip_ws(body, after)
+        if after >= len(body) or body[after] != "{":
+            continue
+        block, end = _read_braces(body, after)
+        actions = _actions_in_condition(cond, aliases)
+        if not actions:
+            continue
+        inner = block[1:-1] if block.startswith("{") and block.endswith("}") else block
+        blocks.append({"start": match.start(), "end": end, "actions": actions, "inner": inner})
+    return blocks
+
+
+def _query_execute_spans(body):
+    found = []
+    for match in re.finditer(r"queryExecute\s*\(", body or "", re.I):
+        sql, index = _read_string(body, match.end())
+        if sql is None:
+            continue
+        index = _skip_ws(body, index)
+        params = ""
+        if index < len(body) and body[index] == ",":
+            params, index = _read_braces(body, index + 1)
+        found.append((match.start(), index, _shape_from_script_sql(sql, params)))
+    return found
 
 
 def _kebab(name):
@@ -513,8 +764,92 @@ def analyze_source(content, source_name="page.cfm"):
     output_queries = []
     notes = []
     stack = []
+    action_only = []
     procs = []
     invokes = []
+    aliases = _collect_aliases(page_text)
+
+    def _active_actions():
+        found = []
+        for frame in stack:
+            found.extend(frame.get("actions") or [])
+        return found
+
+    def _submit_active():
+        return any(frame.get("guard") == "submit" for frame in stack)
+
+    def _touch(is_write):
+        for frame in reversed(stack):
+            if frame.get("branch_actions"):
+                frame["has_work"] = True
+                if is_write:
+                    frame["has_write"] = True
+                return
+
+    def _flush_branch(frame):
+        if frame.get("branch_actions") and frame.get("has_work") and not frame.get("has_write"):
+            action_only.append(list(frame["branch_actions"]))
+        frame["branch_actions"] = []
+        frame["actions"] = []
+        frame["has_work"] = False
+        frame["has_write"] = False
+
+    def _make_frame(raw):
+        actions = _actions_in_condition(raw, aliases)
+        if actions:
+            guard = "action"
+        elif _is_submit_guard(raw):
+            guard = "submit"
+        else:
+            guard = "open"
+        return {
+            "guard": guard,
+            "actions": list(actions),
+            "branch_actions": list(actions),
+            "has_work": False,
+            "has_write": False,
+            "case": False,
+        }
+
+    def _close_case():
+        if stack and stack[-1].get("case"):
+            _flush_branch(stack.pop())
+
+    def _record(op):
+        op["actions"] = [dict(item) for item in _active_actions()]
+        if _submit_active():
+            op["on_submit"] = True
+        _touch(op.get("kind") == "write")
+        data_ops.append(op)
+
+    def _record_script(body):
+        blocks = _script_action_blocks(body, aliases)
+        for start, _end, shape in _query_execute_spans(body):
+            actions = []
+            for block in blocks:
+                if block["start"] <= start < block["end"]:
+                    actions.extend(block["actions"])
+            if actions:
+                stack.append({
+                    "guard": "action",
+                    "actions": actions,
+                    "branch_actions": [],
+                    "has_work": False,
+                    "has_write": False,
+                    "case": False,
+                })
+            _record(_query_op(shape, {}, False, "queryExecute"))
+            if actions:
+                stack.pop()
+        for block in blocks:
+            has_write = False
+            for start, _end, shape in _query_execute_spans(body):
+                if block["start"] <= start < block["end"] and shape.get("verb") in ("INSERT", "UPDATE", "DELETE"):
+                    has_write = True
+            if block["inner"].strip() and not has_write:
+                action_only.append(block["actions"])
+        if body.strip():
+            _touch(False)
 
     for event in events:
         name = event["name"]
@@ -525,22 +860,80 @@ def analyze_source(content, source_name="page.cfm"):
             continue
 
         if name == "cfif" and not event["close"]:
-            stack.append("submit" if _is_submit_guard(event["raw"]) else "open")
+            stack.append(_make_frame(event["raw"]))
             continue
         if name == "cfelseif" and not event["close"]:
             if stack:
-                stack[-1] = "submit" if _is_submit_guard(event["raw"]) else "open"
+                _flush_branch(stack[-1])
+                stack[-1] = _make_frame(event["raw"])
             continue
         if name == "cfelse" and not event["close"]:
-            if stack and stack[-1] == "submit":
-                stack[-1] = "display"
+            if stack:
+                _flush_branch(stack[-1])
+                stack[-1]["guard"] = "display"
             continue
         if name == "cfif" and event["close"]:
             if stack:
+                _flush_branch(stack.pop())
+            continue
+        if name == "cfswitch" and not event["close"]:
+            stack.append({
+                "guard": "switch",
+                "actions": [],
+                "branch_actions": [],
+                "subject": _switch_subject(attrs.get("expression", ""), aliases),
+                "has_work": False,
+                "has_write": False,
+                "case": False,
+            })
+            continue
+        if name == "cfcase" and not event["close"]:
+            _close_case()
+            subject = None
+            for frame in reversed(stack):
+                if frame.get("guard") == "switch":
+                    subject = frame.get("subject")
+                    break
+            actions = []
+            if subject:
+                delim = attrs.get("delimiters") or ","
+                for value in attrs.get("value", "").split(delim):
+                    value = value.strip().strip("'\"")
+                    if value and "#" not in value:
+                        actions.append({
+                            "scope": subject[0],
+                            "name": subject[1],
+                            "value": value,
+                            "kind": "equals",
+                        })
+            stack.append({
+                "guard": "action" if actions else "open",
+                "actions": actions,
+                "branch_actions": list(actions),
+                "has_work": False,
+                "has_write": False,
+                "case": True,
+            })
+            continue
+        if name == "cfdefaultcase" and not event["close"]:
+            _close_case()
+            stack.append({
+                "guard": "display",
+                "actions": [],
+                "branch_actions": [],
+                "has_work": False,
+                "has_write": False,
+                "case": True,
+            })
+            continue
+        if name in ("cfcase", "cfdefaultcase") and event["close"]:
+            _close_case()
+            continue
+        if name == "cfswitch" and event["close"]:
+            _close_case()
+            if stack and stack[-1].get("guard") == "switch":
                 stack.pop()
             continue
-
-        on_submit = "submit" in stack
 
         if name == "cfparam" and not event["close"]:
             full = attrs.get("name", "")
@@ -577,9 +970,11 @@ def analyze_source(content, source_name="page.cfm"):
             output_queries.append(attrs["query"])
             continue
         if name == "cflocation" and not event["close"]:
+            _touch(False)
             notes.append(f"After this request the page redirects to {attrs.get('url', 'another page')}.")
             continue
         if name == "cfhttp" and not event["close"]:
+            _touch(False)
             notes.append(
                 f"The page calls an external URL ({attrs.get('url', 'http')}). "
                 "That stays a server-side call, not a browser endpoint."
@@ -589,7 +984,7 @@ def analyze_source(content, source_name="page.cfm"):
         if name == "cfquery" and not event["close"]:
             shape = _parse_sql(event["body"])
             _note_binds(shape, inputs, defaults, types)
-            data_ops.append(_query_op(shape, attrs, on_submit, "cfquery"))
+            _record(_query_op(shape, attrs, False, "cfquery"))
             continue
 
         if name == "cfstoredproc" and not event["close"]:
@@ -603,7 +998,7 @@ def analyze_source(content, source_name="page.cfm"):
                 "set_columns": [],
                 "binds": [],
                 "types": {},
-                "on_submit": on_submit,
+                "on_submit": False,
                 "source": "cfstoredproc",
                 "params": [],
             })
@@ -632,13 +1027,13 @@ def analyze_source(content, source_name="page.cfm"):
             procs[-1]["result"] = attrs.get("name", "result")
             continue
         if name == "cfstoredproc" and event["close"] and procs:
-            data_ops.append(_finish_proc(procs.pop()))
+            _record(_finish_proc(procs.pop()))
             continue
 
         if name == "cfinvoke" and not event["close"]:
-            op = _invoke_op(event["raw"], attrs, on_submit, inputs, defaults, types)
+            op = _invoke_op(event["raw"], attrs, False, inputs, defaults, types)
             if event["raw"].rstrip().endswith("/>"):
-                data_ops.append(op)
+                _record(op)
             else:
                 invokes.append(op)
             continue
@@ -646,7 +1041,7 @@ def analyze_source(content, source_name="page.cfm"):
             _add_invoke_argument(invokes[-1], event["raw"], inputs, defaults, types)
             continue
         if name == "cfinvoke" and event["close"] and invokes:
-            data_ops.append(invokes.pop())
+            _record(invokes.pop())
             continue
 
         if name in ("cfinsert", "cfupdate") and not event["close"]:
@@ -665,12 +1060,26 @@ def analyze_source(content, source_name="page.cfm"):
                 "on_submit": True,
                 "source": name,
             })
+            _record(data_ops.pop())
             continue
 
         if name == "cfscript" and not event["close"]:
-            for shape in _query_executes(event["body"]):
+            for _start, _end, shape in _query_execute_spans(event["body"]):
                 _note_binds(shape, inputs, defaults, types)
-                data_ops.append(_query_op(shape, {}, on_submit, "queryExecute"))
+            _record_script(event["body"])
+            continue
+
+        if not event["close"] and name not in {
+            "cfparam", "cfloop", "form", "cfform", "input", "cfinput",
+            "select", "cfselect", "textarea", "cftextarea", "cfprocparam", "cfprocresult",
+            "cfargument", "cfreturn",
+        }:
+            _touch(False)
+
+    while stack:
+        frame = stack.pop()
+        if frame.get("guard") != "switch":
+            _flush_branch(frame)
 
     if re.search(r"\bsession\s*\.\s*[A-Za-z_]", content, re.I):
         notes.append(
@@ -682,23 +1091,42 @@ def analyze_source(content, source_name="page.cfm"):
         row for row in inputs.values()
         if not (row["scope"] == "form" and row["name"].lower() in _MODE_PARAMS)
     ]
-    reads = [op for op in data_ops if op["kind"] == "read" and not op["on_submit"]]
+    has_id = any(row["scope"] == "url" and _is_id_name(row["name"]) for row in page_inputs)
+
+    def _scoped_write(op):
+        return any(_action_method(action, has_id) for action in op.get("actions") or [])
+
+    reads = [
+        op for op in data_ops
+        if op["kind"] == "read" and not op["on_submit"] and not _scoped_write(op)
+    ]
     submit_reads = [op for op in data_ops if op["kind"] == "read" and op["on_submit"]]
     writes = [op for op in data_ops if op["kind"] == "write"]
-    if not reads and submit_reads and not writes:
+    if not reads and submit_reads and not writes and not action_only:
         reads = submit_reads
         submit_reads = []
 
-    foreign_post = _foreign_form(forms, source_name) and not writes
+    page_resource = ""
+    for op in data_ops:
+        page_resource = _resource_from_table(op.get("table", ""))
+        if page_resource:
+            break
+    if not page_resource:
+        page_resource = _resource_from_file(source_name) or "resource"
+
+    foreign_post = _foreign_form(forms, source_name) and not writes and not action_only
     endpoints = []
-    if reads or (page_inputs and not writes and not foreign_post):
+    if reads or (page_inputs and not writes and not action_only and not foreign_post):
         endpoints.append(_read_endpoint(
             reads, page_inputs, defaults, types, output_queries, source_name,
-            include_form_filters=not writes,
+            include_form_filters=not writes and not action_only,
             forms=forms,
         ))
     endpoints.extend(_write_endpoints(
         writes, page_inputs, defaults, types, submit_reads, source_name,
+    ))
+    endpoints.extend(_action_endpoints(
+        action_only, page_inputs, defaults, types, page_resource, has_id, endpoints,
     ))
     for event in events:
         if event["name"] == "cffunction" and not event["close"]:
@@ -797,12 +1225,21 @@ def _public_input(row, defaults, types):
 
 def _public_op(op):
     write = op.get("kind") == "write" or op.get("verb") in ("INSERT", "UPDATE", "DELETE")
+    phrase = _trigger_phrase(op.get("actions") or [])
+    if write and phrase:
+        when = "save, when " + phrase
+    elif phrase:
+        when = "when " + phrase
+    elif write:
+        when = "save"
+    else:
+        when = "after submit" if op.get("on_submit") else "page load"
     item = {
         "name": op.get("result") or op.get("name", ""),
         "operation": op.get("verb", ""),
         "table": op.get("table", ""),
         "fields": op.get("columns") or op.get("set_columns") or [],
-        "when": "save" if write else ("after submit" if op.get("on_submit") else "page load"),
+        "when": when,
         "source": op.get("source", ""),
     }
     if op.get("procedure"):
@@ -954,6 +1391,10 @@ def _write_endpoints(writes, page_inputs, defaults, types, submit_reads, source_
             prior["set_columns"] = list(dict.fromkeys((prior.get("set_columns") or []) + (op.get("set_columns") or [])))
             prior["binds"] = list(dict.fromkeys((prior.get("binds") or []) + (op.get("binds") or [])))
             prior["columns"] = list(dict.fromkeys((prior.get("columns") or []) + (op.get("columns") or [])))
+            prior["actions"] = (prior.get("actions") or []) + [
+                action for action in (op.get("actions") or [])
+                if action not in (prior.get("actions") or [])
+            ]
             continue
         seen[key] = op
         collapsed.append(op)
@@ -998,7 +1439,12 @@ def _write_endpoints(writes, page_inputs, defaults, types, submit_reads, source_
         body = []
         body_seen = set()
         for name in candidates:
-            if name.lower() in body_seen or name.lower() in _MODE_PARAMS:
+            trigger_names = {
+                action["name"].lower()
+                for action in (op.get("actions") or [])
+                if action.get("kind") == "presence"
+            }
+            if name.lower() in body_seen or name.lower() in _MODE_PARAMS or name.lower() in trigger_names:
                 continue
             if name.lower() in id_names and method != "POST":
                 continue
@@ -1019,6 +1465,7 @@ def _write_endpoints(writes, page_inputs, defaults, types, submit_reads, source_
             summary = f"Delete the row from {table}."
         else:
             summary = "Submit the form."
+        summary = _with_trigger(summary, op.get("actions"))
 
         endpoint = {
             "method": method,
@@ -1028,11 +1475,75 @@ def _write_endpoints(writes, page_inputs, defaults, types, submit_reads, source_
             "body": body,
             "operations": [f"{verb} {table}".strip()],
         }
+        triggers = _trigger_list(op.get("actions"))
+        if triggers:
+            endpoint["triggeredBy"] = triggers
         if submit_reads:
             endpoint["response"] = {
                 (read.get("result") or read.get("name") or "result"): {"fields": read.get("columns") or ["*"]}
                 for read in submit_reads
             }
+        endpoints.append(endpoint)
+    return endpoints
+
+
+def _action_endpoints(groups, page_inputs, defaults, types, resource, has_id, existing):
+    covered = set()
+    for endpoint in existing:
+        for trigger in endpoint.get("triggeredBy") or []:
+            covered.add((trigger["source"].lower(), str(trigger["value"]).lower(), endpoint["method"]))
+    form_inputs = [row for row in page_inputs if row["scope"] == "form"]
+    url_inputs = [row for row in page_inputs if row["scope"] == "url"]
+    buckets = {}
+    for actions in groups:
+        for action in actions:
+            method = _action_method(action, has_id)
+            if not method:
+                continue
+            trigger = _one_trigger(action)
+            key = (trigger["source"].lower(), str(trigger["value"]).lower(), method)
+            if key in covered:
+                continue
+            covered.add(key)
+            buckets.setdefault(method, []).append(trigger)
+    endpoints = []
+    create_values = {"add", "create", "insert", "new", "copy", "clone"}
+    for method, triggers in buckets.items():
+        path = "/" + (resource or "resource")
+        path_params = []
+        creates = any(str(trigger["value"]).lower() in create_values for trigger in triggers)
+        if method != "POST" or (has_id and not creates):
+            for row in url_inputs + form_inputs:
+                if _is_row_id(row["name"], resource):
+                    path += "/{" + row["name"] + "}"
+                    path_params.append(_typed(row["name"], row["scope"], defaults, types, {}))
+                    break
+        skip = {trigger["source"].split(".")[-1].lower() for trigger in triggers}
+        body = []
+        if method != "DELETE":
+            for row in form_inputs:
+                if row["name"].lower() in _MODE_PARAMS or row["name"].lower() in skip:
+                    continue
+                body.append(_typed(row["name"], "form", defaults, types, {}))
+        phrase = " or ".join(trigger["when"] for trigger in triggers)
+        if method == "DELETE":
+            verb = "Delete the row"
+        elif method == "PUT":
+            verb = "Update the row"
+        elif creates:
+            verb = "Create a row"
+        else:
+            verb = "Run this action"
+        endpoint = {
+            "method": method,
+            "path": path,
+            "summary": "{} when {}.".format(verb, phrase),
+            "pathParams": path_params,
+            "triggeredBy": triggers,
+            "operations": ["{} {}".format(method, resource or "resource")],
+        }
+        if body:
+            endpoint["body"] = body
         endpoints.append(endpoint)
     return endpoints
 
@@ -1181,6 +1692,8 @@ def render_text(report):
                 lines.append("  Path: " + ", ".join(_fmt_param(param) for param in ep["pathParams"]))
             if ep.get("queryParams"):
                 lines.append("  Query: " + ", ".join(_fmt_param(param) for param in ep["queryParams"]))
+            if ep.get("triggeredBy"):
+                lines.append("  When: " + " or ".join(trigger["when"] for trigger in ep["triggeredBy"]))
             if ep.get("body"):
                 lines.append("  Body: " + ", ".join(_fmt_param(param) for param in ep["body"]))
             if ep.get("response"):
@@ -1198,6 +1711,97 @@ def render_text(report):
     return "\n".join(lines).rstrip() + "\n"
 
 
+def render_markdown(report):
+    lines = ["# {}".format(report["source"]), ""]
+    lines.append("Inferred HTTP API for a JavaScript client. The page's URL and form actions are separate endpoints from the data it loads on render.")
+    lines.append("")
+    url_inputs = report["inputs"]["url"]
+    form_inputs = report["inputs"]["form"]
+    if url_inputs or form_inputs:
+        lines.append("## Inputs")
+        lines.append("")
+        lines.append("| Scope | Name | Type | Default |")
+        lines.append("| --- | --- | --- | --- |")
+        for row in url_inputs + form_inputs:
+            lines.append("| {} | {} | {} | {} |".format(
+                row["scope"],
+                row["name"],
+                row.get("type", ""),
+                row.get("default", ""),
+            ))
+        lines.append("")
+    if report["dataAccess"]:
+        lines.append("## Data")
+        lines.append("")
+        for op in report["dataAccess"]:
+            fields = ", ".join(op.get("fields") or []) or "*"
+            if op.get("component"):
+                action = "call {}.{}".format(op["component"], op.get("method", "")).strip(".")
+            elif op.get("procedure"):
+                action = "{} {}".format(op["operation"], op["procedure"])
+            elif op.get("table") and op.get("name") and op["name"].lower() not in (op["table"].lower(), "query"):
+                action = "{} {} from {}".format(op["operation"], op["name"], op["table"])
+            else:
+                action = "{} {}".format(op["operation"], op.get("table") or op.get("name") or "query")
+            lines.append("- **{}** — {} [{}]".format(op["when"], action, fields))
+        lines.append("")
+    if not report["endpoints"]:
+        lines.append("## Endpoints")
+        lines.append("")
+        lines.append("No API endpoints inferred.")
+        lines.append("")
+    else:
+        lines.append("## Endpoints")
+        lines.append("")
+        for ep in report["endpoints"]:
+            lines.append("### `{} {}`".format(ep["method"], ep["path"]))
+            lines.append("")
+            lines.append(ep["summary"])
+            lines.append("")
+            if ep.get("fromFunction"):
+                lines.append("From function `{}()`.".format(ep["fromFunction"]))
+                lines.append("")
+            if ep.get("triggeredBy"):
+                lines.append("**When**")
+                lines.append("")
+                for trigger in ep["triggeredBy"]:
+                    lines.append("- {}".format(trigger["when"]))
+                lines.append("")
+            if ep.get("pathParams"):
+                lines.append("**Path**")
+                lines.append("")
+                for param in ep["pathParams"]:
+                    lines.append("- {}".format(_fmt_param(param)))
+                lines.append("")
+            if ep.get("queryParams"):
+                lines.append("**Query**")
+                lines.append("")
+                for param in ep["queryParams"]:
+                    lines.append("- {}".format(_fmt_param(param)))
+                lines.append("")
+            if ep.get("body"):
+                lines.append("**Body**")
+                lines.append("")
+                for param in ep["body"]:
+                    lines.append("- {}".format(_fmt_param(param)))
+                lines.append("")
+            if ep.get("response"):
+                lines.append("**Returns**")
+                lines.append("")
+                for key, spec in ep["response"].items():
+                    fields = ", ".join(spec.get("fields") or ["*"])
+                    mark = " Lookup. This can be its own GET later." if spec.get("lookup") else ""
+                    lines.append("- `{}`: {}{}".format(key, fields, mark))
+                lines.append("")
+    if report["notes"]:
+        lines.append("## Notes")
+        lines.append("")
+        for note in report["notes"]:
+            lines.append("- {}".format(note))
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def _fmt_param(param):
     bits = [param["name"]]
     if param.get("type"):
@@ -1210,6 +1814,51 @@ def _fmt_param(param):
 
 
 _INCLUDE_TAG = re.compile(r"<cfinclude\b[^>]*>", re.I)
+_DYN_TMPL = re.compile(
+    r"^(?P<prefix>.*?)#\s*(?P<scope>url|form)\s*\.\s*(?P<var>[A-Za-z_][\w]*)\s*#(?P<suffix>[^#]*)$",
+    re.I,
+)
+
+
+def _expand_dynamic_template(path, template, seen, notes):
+    """Turn actions/#url.action#.cfm into one cfif per file in that folder."""
+    match = _DYN_TMPL.match(template.replace("\\", "/"))
+    if not match:
+        return None
+    prefix = match.group("prefix")
+    scope = match.group("scope").lower()
+    var = match.group("var")
+    suffix = match.group("suffix").split("?")[0].strip()
+    if suffix.lower() not in {".cfm", ".cfc", ""}:
+        return None
+    if not prefix and var.lower() not in _DISPATCHERS and not _command_verb(var):
+        return None
+    folder = (path.parent / prefix).resolve() if prefix else path.parent.resolve()
+    if not folder.is_dir():
+        notes.append("Did not find action folder {} for {}.{}.".format(prefix.strip("/") or ".", scope, var))
+        return None
+    ext = suffix or ".cfm"
+    children = sorted(child for child in folder.glob("*" + ext) if child.is_file())
+    if len(children) > 40:
+        notes.append("Action folder {} has more than 40 files. Only the first 40 were read.".format(prefix.strip("/") or "."))
+        children = children[:40]
+    blocks = []
+    for child in children:
+        resolved = child.resolve()
+        if resolved in seen or resolved == path.resolve():
+            continue
+        if '"' in child.stem or "'" in child.stem:
+            continue
+        seen.add(resolved)
+        inner, inner_notes = _load_with_includes(child, seen)
+        notes.extend(inner_notes)
+        blocks.append('<cfif {}.{} EQ "{}">\n{}\n</cfif>'.format(scope, var, child.stem, inner))
+    where = prefix.strip("/") or "."
+    if blocks:
+        notes.append("Read {} action file(s) from {} for {}.{}.".format(len(blocks), where, scope, var))
+    else:
+        notes.append("No action files in {} for {}.{}.".format(where, scope, var))
+    return "\n".join(blocks)
 
 
 def _load_with_includes(path, seen):
@@ -1219,16 +1868,22 @@ def _load_with_includes(path, seen):
 
     def replace(match):
         template = extract_cf_attributes(match.group(0)).get("template", "").strip()
-        if not template or template.startswith(("#", "/", "http")):
+        if "#" in template:
+            expanded = _expand_dynamic_template(path, template, seen, notes)
+            if expanded is None:
+                notes.append(f"Did not open include {template}. Its queries are not part of this result.")
+                return match.group(0)
+            return expanded
+        if not template or template.startswith(("/", "http")):
             if template:
                 notes.append(f"Did not open include {template}. Its queries are not part of this result.")
-            return " "
+            return match.group(0)
         target = (path.parent / template).resolve()
         if target in seen:
             return " "
         if not target.is_file():
             notes.append(f"Did not find include {template}. Its queries are not part of this result.")
-            return " "
+            return match.group(0)
         seen.add(target)
         inner, inner_notes = _load_with_includes(target, seen)
         notes.extend(inner_notes)
@@ -1247,14 +1902,38 @@ def analyze_file(path):
     return report
 
 
+def markdown_path(source, out=None):
+    source_path = Path(source)
+    if not out:
+        return source_path.with_name(source_path.stem + ".api.md")
+    dest = Path(out)
+    if out.endswith(("/", "\\")) or dest.is_dir():
+        dest.mkdir(parents=True, exist_ok=True)
+        return dest / (source_path.stem + ".api.md")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
 def main(argv):
     args = list(argv)
     as_json = False
+    to_stdout = False
+    out = None
     if "--json" in args:
         as_json = True
         args.remove("--json")
+    if "--stdout" in args:
+        to_stdout = True
+        args.remove("--stdout")
+    if "--out" in args:
+        index = args.index("--out")
+        if index + 1 >= len(args):
+            print("Usage: python cf_api.py <file.cfm> [--out file.md] [--stdout] [--json]", flush=True)
+            return 1
+        out = args[index + 1]
+        del args[index:index + 2]
     if not args:
-        print("Usage: python cf_api.py <file.cfm> [--json]", flush=True)
+        print("Usage: python cf_api.py <file.cfm> [--out file.md] [--stdout] [--json]", flush=True)
         return 1
     try:
         report = analyze_file(args[0])
@@ -1263,8 +1942,14 @@ def main(argv):
         return 1
     if as_json:
         print(json.dumps(report, indent=2))
-    else:
-        print(render_text(report), end="")
+        return 0
+    text = render_markdown(report)
+    if to_stdout:
+        print(text, end="")
+        return 0
+    dest = markdown_path(args[0], out)
+    dest.write_text(text, encoding="utf-8")
+    print("Wrote {}".format(dest))
     return 0
 
 

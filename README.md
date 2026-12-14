@@ -10,12 +10,11 @@ From this directory:
 
 ```bash
 python3 cf_api.py page.cfm
-python3 cf_api.py page.cfm --json
 ```
 
-On Windows, use `python` in place of `python3`.
+That writes `page.api.md` next to `page.cfm`. `--out report.md` chooses another file, and a directory writes `<name>.api.md` inside it. `--stdout` prints the markdown instead of writing a file. `--json` prints the same report as JSON.
 
-`--json` prints the same report as JSON (`inputs`, `dataAccess`, `endpoints`, `notes`).
+On Windows, use `python` in place of `python3`.
 
 ## What it proposes
 
@@ -37,6 +36,8 @@ The path comes from the main query's table. `items` stays `items`. An id-style U
 
 Writes follow the SQL verb: `INSERT` is `POST`, `UPDATE` is `PUT`, `DELETE` is `DELETE`. An insert and an update of the same table are two endpoints that share the form body. Submit buttons are left off the body.
 
+Branches chosen by a form or URL variable are endpoints too. `url.action eq "save"`, `form.mode eq "delete"`, a `cfswitch` on those variables, and a submit button such as `form.btnDelete` each become a call. The report names the variable under **When**. `view`, `list`, and `edit` stay on the GET. A folder include such as `actions/#url.action#.cfm` is read file by file, and each file is that action.
+
 A lookup that does not use the page id, such as a status dropdown, stays on the page GET and is marked so it can become its own GET later.
 
 Relative `cfinclude` files are read in, so a query that lives in an include still counts. A `<cflocation>` is reported as a redirect. A `<cfhttp>` stays a server-side call. `session` is reported as data the API should load from a credential.
@@ -45,7 +46,7 @@ On a `.cfc`, public functions become their own endpoints. On a `.cfm`, only `acc
 
 ## VS Code task
 
-Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette.
+Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The task writes `<filename>.api.md` beside the file you have open.
 
 ```json
 {
@@ -99,4 +100,4 @@ Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then
 }
 ```
 
-`${file}` is the file open in the editor. The working directory is `python_cf_parser` so `cf_api.py` can import the parser next to it. The report opens in the Terminal panel.
+`${file}` is the file open in the editor. The working directory is `python_cf_parser` so `cf_api.py` can import the parser next to it. The terminal prints the path of the markdown file. Open that file to read the endpoints.
