@@ -12,7 +12,7 @@ From this directory:
 python3 cf_api.py page.cfm
 ```
 
-That writes `docs/page.api.md` in the same folder as `page.cfm`. `--out report.md` chooses another file, and a directory writes `<name>.api.md` inside it. `--stdout` prints the markdown instead of writing a file. `--json` prints the same report as JSON.
+That writes the report into the same `docs` folder `cf_docgen.py` uses. A file at `admin/edit.cfm` becomes `docs/admin/edit.api.md`, next to the `docs/admin/edit.cfm.md` page doc. `--out report.md` chooses another file, and a directory writes `<name>.api.md` inside it. `--stdout` prints the markdown instead of writing a file. `--json` prints the same report as JSON.
 
 On Windows, use `python` in place of `python3`.
 
@@ -38,7 +38,7 @@ Writes follow the SQL verb: `INSERT` is `POST`, `UPDATE` is `PUT`, `DELETE` is `
 
 Branches chosen by a form or URL variable are endpoints too. `url.action eq "save"`, `form.mode eq "delete"`, a `cfswitch` on those variables, and a submit button such as `form.btnDelete` each become a call. The report names the variable under **When**. `view`, `list`, and `edit` stay on the GET. A folder include such as `actions/#url.action#.cfm` is read file by file, and each file is that action.
 
-Any other check on a form or URL field is shown while the tool runs, with the ColdFusion for that branch, and the question **Should this be an API endpoint?** `<cfif form.cnclBtn>` is one of these. Answer `y` and it asks for the HTTP method and path. Pressing Enter on the path keeps the suggestion, such as `/items/{id}/cancel`. Pressing Enter on the question leaves that branch out. If the terminal cannot ask, those branches are written under **Possible endpoints** with the code. A check that only tests the record id, such as `url.id`, stays a path parameter.
+A branch that tests a form or URL field is shown while the tool runs, with that ColdFusion, and the question **Should this be an API endpoint?** That includes cancel and delete, such as `<cfif form.cnclBtn>`, `<cfif form.cancel>`, and `<cfif url.action eq "delete">`, even when a method is already guessed. Answer `y` and it asks for the HTTP method and path. Pressing Enter keeps the suggestion. Pressing Enter on the question leaves that branch out. If the terminal cannot ask, those branches are written under **Possible endpoints** with the code. A check that only tests the record id, such as `url.id`, stays a path parameter.
 
 A lookup that does not use the page id, such as a status dropdown, stays on the page GET and is marked so it can become its own GET later.
 
@@ -48,7 +48,7 @@ On a `.cfc`, public functions become their own endpoints. On a `.cfm`, only `acc
 
 ## VS Code task
 
-Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The task writes `docs/<filename>.api.md` in the folder that holds the file you have open.
+Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The task writes `<filename>.api.md` into the same `docs` folder the other generator uses.
 
 ```json
 {

@@ -245,7 +245,7 @@ def _collect_aliases(text):
     )
     for match in pattern.finditer(text or ""):
         local, scope, var = match.group(1), match.group(2).lower(), match.group(3)
-        if var.lower() in _DISPATCHERS or local.lower() in _DISPATCHERS:
+        if local.lower() not in {"url", "form"}:
             aliases[local.lower()] = (scope, var)
     return aliases
 
@@ -869,6 +869,131 @@ def _is_row_id(name, resource):
     return low in {"id", res + "id", singular + "id"}
 
 
+def _script_branch_review(body, aliases):
+    found = []
+    for match in re.finditer(r"\bif\s*\(", body or "", re.I):
+        cond, after = _read_wrapped(body, match.end() - 1, "(", ")")
+        if not cond:
+            continue
+        after = _skip_ws(body, after)
+        if after >= len(body) or body[after] != "{":
+            continue
+        _block, end = _read_braces(body, after)
+        checks = _field_mentions(cond, aliases)
+        if not checks:
+            continue
+        code = _clip_code(body[match.start():end])
+        if code:
+            found.append({"checks": checks, "code": code})
+    return found
+
+
+def _branch_review(text, aliases):
+    """Form and URL branches, including ones that live inside a function."""
+    found = []
+    stack = []
+
+    def flush(frame, end_pos=None):
+        if frame.get("checks") and frame.get("start") is not None and end_pos is not None:
+            code = _clip_code(text[frame["start"]:end_pos])
+            if code:
+                found.append({"checks": list(frame["checks"]), "code": code})
+        frame["checks"] = []
+        frame["start"] = None
+
+    def close_case(end_pos=None):
+        if stack and stack[-1].get("case"):
+            flush(stack.pop(), end_pos)
+
+    for event in _walk(text or ""):
+        name = event["name"]
+        attrs = event["attrs"]
+        if name == "cffunction" and not event["close"] and event.get("body"):
+            nested = dict(aliases)
+            nested.update(_collect_aliases(event["body"]))
+            found.extend(_branch_review(event["body"], nested))
+            continue
+        if name == "cfscript" and not event["close"]:
+            found.extend(_script_branch_review(event["body"], aliases))
+            continue
+        if name == "cfif" and not event["close"]:
+            stack.append({
+                "checks": _field_mentions(event["raw"], aliases),
+                "start": event["pos"],
+                "case": False,
+            })
+            continue
+        if name == "cfelseif" and not event["close"]:
+            if stack:
+                flush(stack[-1], event["pos"])
+                stack[-1] = {
+                    "checks": _field_mentions(event["raw"], aliases),
+                    "start": event["pos"],
+                    "case": False,
+                }
+            continue
+        if name == "cfelse" and not event["close"]:
+            if stack:
+                flush(stack[-1], event["pos"])
+                stack[-1]["checks"] = []
+                stack[-1]["start"] = None
+            continue
+        if name == "cfif" and event["close"]:
+            if stack:
+                flush(stack.pop(), event["end"])
+            continue
+        if name == "cfswitch" and not event["close"]:
+            stack.append({
+                "guard": "switch",
+                "review_subject": _scoped_subject(attrs.get("expression", ""), aliases),
+                "checks": [],
+                "start": None,
+                "case": False,
+            })
+            continue
+        if name == "cfcase" and not event["close"]:
+            close_case(event["pos"])
+            review_subject = None
+            for frame in reversed(stack):
+                if frame.get("guard") == "switch":
+                    review_subject = frame.get("review_subject")
+                    break
+            checks = []
+            if review_subject:
+                delim = attrs.get("delimiters") or ","
+                for value in attrs.get("value", "").split(delim):
+                    value = value.strip().strip("'\"")
+                    if value and "#" not in value:
+                        checks.append({
+                            "scope": review_subject[0],
+                            "name": review_subject[1],
+                            "value": value,
+                            "kind": "equals",
+                        })
+            stack.append({
+                "checks": checks,
+                "start": event["pos"],
+                "case": True,
+            })
+            continue
+        if name == "cfdefaultcase" and not event["close"]:
+            close_case(event["pos"])
+            continue
+        if name in ("cfcase", "cfdefaultcase") and event["close"]:
+            close_case(event["end"])
+            continue
+        if name == "cfswitch" and event["close"]:
+            close_case(event["pos"])
+            if stack and stack[-1].get("guard") == "switch":
+                stack.pop()
+            continue
+    while stack:
+        frame = stack.pop()
+        if frame.get("guard") != "switch":
+            flush(frame, len(text or ""))
+    return found
+
+
 def analyze_source(content, source_name="page.cfm"):
     content = content.replace("\r\n", "\n").replace("\r", "\n")
     events = list(_walk(content))
@@ -992,8 +1117,6 @@ def analyze_source(content, source_name="page.cfm"):
             if after >= len(body) or body[after] != "{":
                 continue
             block, end = _read_braces(body, after)
-            if _actions_in_condition(cond, aliases):
-                continue
             checks = _field_mentions(cond, aliases)
             if not checks:
                 continue
@@ -1252,6 +1375,12 @@ def analyze_source(content, source_name="page.cfm"):
         if frame.get("guard") != "switch":
             _flush_branch(frame, len(content))
 
+    for event in events:
+        if event["name"] == "cffunction" and not event["close"] and event.get("body"):
+            nested = dict(aliases)
+            nested.update(_collect_aliases(event["body"]))
+            review.extend(_branch_review(event["body"], nested))
+
     if re.search(r"\bsession\s*\.\s*[A-Za-z_]", content, re.I):
         notes.append(
             "The page reads session data. A JavaScript client should send a credential, "
@@ -1299,7 +1428,7 @@ def analyze_source(content, source_name="page.cfm"):
     endpoints.extend(_action_endpoints(
         action_only, page_inputs, defaults, types, page_resource, has_id, endpoints,
     ))
-    unassigned = _review_candidates(review, endpoints, page_inputs, page_resource)
+    unassigned = _review_candidates(review, endpoints, page_inputs, page_resource, has_id)
     for event in events:
         if event["name"] == "cffunction" and not event["close"]:
             endpoints.extend(_endpoints_from_function(event, source_name))
@@ -1746,17 +1875,28 @@ def _suggest_path(checks, resource, id_name):
     return path + "/" + slug
 
 
-def _review_candidates(review, endpoints, page_inputs, resource):
-    """Form and URL checks that did not already become an endpoint."""
+def _matching_endpoints(endpoints, checks):
+    keys = set()
+    for check in checks or []:
+        source = "{}.{}".format(check["scope"], check["name"]).lower()
+        keys.add((source, str(check.get("value", "")).lower()))
+    matched = []
+    for endpoint in endpoints or []:
+        for trigger in endpoint.get("triggeredBy") or []:
+            pair = (trigger.get("source", "").lower(), str(trigger.get("value", "")).lower())
+            if pair in keys:
+                matched.append(endpoint)
+                break
+    return matched
+
+
+def _review_candidates(review, endpoints, page_inputs, resource, has_id):
+    """Every form or URL branch, including cancel and delete."""
     id_name = ""
     for row in page_inputs:
         if row["scope"] == "url" and _is_row_id(row["name"], resource):
             id_name = row["name"]
             break
-    covered = set()
-    for endpoint in endpoints:
-        for trigger in endpoint.get("triggeredBy") or []:
-            covered.add((trigger.get("source", "").lower(), str(trigger.get("value", "")).lower()))
     found = []
     seen = set()
     for item in review:
@@ -1767,10 +1907,6 @@ def _review_candidates(review, endpoints, page_inputs, resource):
                 continue
             if _is_id_name(name):
                 continue
-            source = "{}.{}".format(check["scope"], check["name"]).lower()
-            value = check["value"].lower()
-            if (source, value) in covered or (source, name) in covered:
-                continue
             interesting.append(check)
         if not interesting:
             continue
@@ -1780,13 +1916,25 @@ def _review_candidates(review, endpoints, page_inputs, resource):
             continue
         seen.add(key)
         first = interesting[0]
+        suggested_method = ""
+        for check in interesting:
+            suggested_method = _action_method(check, has_id) or suggested_method
+        suggested_path = _suggest_path(interesting, resource, id_name)
+        if suggested_method in {"DELETE", "PUT"} and id_name:
+            suggested_path = "/{}/{{{}}}".format(resource or "resource", id_name)
+        for endpoint in _matching_endpoints(endpoints, interesting):
+            suggested_method = suggested_method or endpoint.get("method") or ""
+            if endpoint.get("path"):
+                suggested_path = endpoint["path"]
+            break
         found.append({
             "source": label,
             "name": first["name"],
             "scope": first["scope"],
             "checks": interesting,
             "code": item.get("code", ""),
-            "suggestedPath": _suggest_path(interesting, resource, id_name),
+            "suggestedMethod": suggested_method,
+            "suggestedPath": suggested_path,
             "when": _check_label(interesting),
         })
     return found
@@ -1827,10 +1975,22 @@ def prompt_for_unassigned(report, read_line=None):
         print("", flush=True)
         print(item.get("code") or item["source"], flush=True)
         print("", flush=True)
+        if item.get("suggestedMethod"):
+            print("Suggested: {} {}".format(item["suggestedMethod"], item["suggestedPath"]), flush=True)
         answer = read_line("Should this be an API endpoint? [y/N] ").strip().lower()
+        matched = _matching_endpoints(report.get("endpoints"), item.get("checks"))
         if answer not in {"y", "yes"}:
+            drop = {id(ep) for ep in matched}
+            if drop:
+                report["endpoints"] = [ep for ep in report["endpoints"] if id(ep) not in drop]
             continue
-        method = read_line("Method (GET, POST, PUT, PATCH, DELETE): ").strip().upper()
+        guess = (item.get("suggestedMethod") or "").upper()
+        if guess:
+            method = read_line("Method (GET, POST, PUT, PATCH, DELETE) [{}]: ".format(guess)).strip().upper()
+            if not method:
+                method = guess
+        else:
+            method = read_line("Method (GET, POST, PUT, PATCH, DELETE): ").strip().upper()
         if method not in _HTTP_METHODS:
             print("Leaving {} for later.".format(item["source"]), flush=True)
             still.append(item)
@@ -1844,6 +2004,21 @@ def prompt_for_unassigned(report, read_line=None):
             for row in report["inputs"]["form"]
             if row["name"].lower() != item["name"].lower() and row["name"].lower() not in _MODE_PARAMS
         ]
+        if matched:
+            endpoint = matched[0]
+            endpoint["method"] = method
+            endpoint["path"] = path
+            endpoint["summary"] = "Runs when {}.".format(item["when"])
+            endpoint["pathParams"] = _params_for_path(path, report)
+            endpoint["assigned"] = True
+            if method == "DELETE":
+                endpoint.pop("body", None)
+            elif form_fields and not endpoint.get("body"):
+                endpoint["body"] = form_fields
+            extra = {id(ep) for ep in matched[1:]}
+            if extra:
+                report["endpoints"] = [ep for ep in report["endpoints"] if id(ep) not in extra]
+            continue
         endpoint = {
             "method": method,
             "path": path,
@@ -2116,7 +2291,10 @@ def render_markdown(report):
         for item in report["unassigned"]:
             lines.append("### `{}`".format(item["source"]))
             lines.append("")
-            lines.append("Suggested path: `{}`".format(item["suggestedPath"]))
+            if item.get("suggestedMethod"):
+                lines.append("Suggested: `{} {}`".format(item["suggestedMethod"], item["suggestedPath"]))
+            else:
+                lines.append("Suggested path: `{}`".format(item["suggestedPath"]))
             lines.append("")
             if item.get("code"):
                 lines.append("```cfm")
@@ -2232,12 +2410,52 @@ def analyze_file(path):
     return report
 
 
+def _is_docgen_tree(docs):
+    if not docs.is_dir():
+        return False
+    for path in docs.rglob("*.md"):
+        if path.name.endswith((".cfm.md", ".cfc.md", ".cfml.md")):
+            return True
+    return False
+
+
+def _docgen_api_path(source):
+    """Put the report in the same docs tree cf_docgen.py writes."""
+    target = Path(source).resolve()
+    exact = None
+    outermost = None
+    cursor = target.parent if target.is_file() else target
+    for _ in range(20):
+        docs = cursor / "docs"
+        try:
+            rel = target.relative_to(cursor)
+        except ValueError:
+            rel = Path(target.name)
+        api = docs / rel.parent / (target.stem + ".api.md")
+        sibling = docs / rel.parent / (rel.name + ".md")
+        if sibling.is_file():
+            exact = api
+            break
+        if _is_docgen_tree(docs):
+            outermost = api
+        if (cursor / ".git").exists():
+            break
+        parent = cursor.parent
+        if parent == cursor:
+            break
+        cursor = parent
+    dest = exact or outermost
+    if dest is None:
+        base = target.parent if target.is_file() else target
+        dest = base / "docs" / (target.stem + ".api.md")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+
 def markdown_path(source, out=None):
     source_path = Path(source)
-    docs = source_path.parent / "docs"
     if not out:
-        docs.mkdir(parents=True, exist_ok=True)
-        return docs / (source_path.stem + ".api.md")
+        return _docgen_api_path(source_path)
     dest = Path(out)
     if out.endswith(("/", "\\")) or dest.is_dir():
         dest.mkdir(parents=True, exist_ok=True)
