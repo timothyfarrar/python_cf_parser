@@ -44,7 +44,174 @@ def strip_outer_cf_tag(tag_str, tag_name):
     inner = re.sub(rf"^<{tag_name}\b\s*", "", tag_str.strip(), flags=re.I)
     inner = re.sub(r"/?>\s*$", "", inner)
     return clean_expr(inner)
-    
+
+
+# Paired CF tags that may wrap attributes inside an HTML tag:
+# <select name="s" <cfif cond>disabled="disabled"</cfif>>
+_PAIRED_CF_TAGS = {
+    "cfif", "cfloop", "cfoutput", "cfquery", "cftry", "cfswitch",
+    "cfscript", "cfsavecontent", "cfmail", "cfhttp", "cfform",
+    "cftransaction", "cflock", "cfthread",
+}
+
+
+def _consume_markup_tag(code, i, n):
+    """i points at '<'. Return the index just after this tag's closing '>'."""
+    j = i + 1
+    quote = None
+    in_hash = False
+    paren_depth = 0
+    while j < n:
+        c2 = code[j]
+        if quote:
+            if c2 == quote:
+                if j + 1 < n and code[j + 1] == quote:
+                    j += 2
+                    continue
+                quote = None
+            j += 1
+            continue
+        if c2 in ('"', "'"):
+            quote = c2
+        elif c2 == "#":
+            in_hash = not in_hash
+        elif c2 == "(":
+            paren_depth += 1
+        elif c2 == ")":
+            paren_depth = max(0, paren_depth - 1)
+        elif c2 == "<" and not in_hash and paren_depth == 0 and re.match(r"</?cf\w+", code[j:], re.I):
+            new_j = _consume_cf_tag_span(code, j, n)
+            j = new_j if new_j > j else j + 1
+            continue
+        elif c2 == ">" and not in_hash and paren_depth == 0:
+            return j + 1
+        j += 1
+    return n
+
+
+def _consume_cf_tag_span(code, start, n):
+    """start points at '<cf...>'. Return the index after the tag, or after its matching close."""
+    m = re.match(r"<(/?)(cf\w+)", code[start:], re.I)
+    if not m:
+        return _consume_markup_tag(code, start, n)
+    is_close = bool(m.group(1))
+    tag = m.group(2).lower()
+    tag_end = _consume_markup_tag(code, start, n)
+    if is_close or tag not in _PAIRED_CF_TAGS:
+        return tag_end
+
+    depth = 1
+    i = tag_end
+    open_rx = re.compile(rf"<{tag}\b", re.I)
+    close_rx = re.compile(rf"</{tag}\b[^>]*>", re.I)
+    while i < n and depth > 0:
+        next_open = open_rx.search(code, i)
+        next_close = close_rx.search(code, i)
+        if not next_close:
+            return tag_end
+        if next_open and next_open.start() < next_close.start():
+            depth += 1
+            i = _consume_markup_tag(code, next_open.start(), n)
+        else:
+            depth -= 1
+            i = next_close.end()
+    return i
+
+
+def strip_inline_cf_blocks(tag_str):
+    """Remove <cfif>...</cfif> (and other paired CF blocks) embedded in a tag."""
+    out = []
+    i = 0
+    n = len(tag_str)
+    while i < n:
+        if re.match(r"<cf\w+", tag_str[i:], re.I):
+            end = _consume_cf_tag_span(tag_str, i, n)
+            if end <= i:
+                out.append(tag_str[i])
+                i += 1
+            else:
+                i = end
+            continue
+        out.append(tag_str[i])
+        i += 1
+    return "".join(out)
+
+
+def _render_inline_fragment(text):
+    """Turn attribute text into a note, expanding nested <cfif> blocks in place."""
+    out = []
+    i = 0
+    n = len(text)
+    while i < n:
+        m = re.search(r"<cfif\b", text[i:], re.I)
+        if not m:
+            out.append(text[i:])
+            break
+        out.append(text[i:i + m.start()])
+        start = i + m.start()
+        end = _consume_cf_tag_span(text, start, n)
+        if end <= start:
+            out.append(text[start:])
+            break
+        out.append(_summarize_cfif_block(text[start:end]))
+        i = end
+    return clean_expr("".join(out))
+
+
+def _summarize_cfif_block(block):
+    open_end = _consume_markup_tag(block, 0, len(block))
+    cond = strip_outer_cf_tag(block[:open_end], "cfif")
+    rest = re.sub(r"</cfif\b[^>]*>\s*$", "", block[open_end:], flags=re.I)
+
+    branches = []
+    current_cond = cond
+    buf = []
+    i = 0
+    while i < len(rest):
+        if re.match(r"<cfelseif\b|<cfelse\b", rest[i:], re.I):
+            branches.append((current_cond, _render_inline_fragment("".join(buf))))
+            tag_end = _consume_markup_tag(rest, i, len(rest))
+            tag = rest[i:tag_end]
+            if re.match(r"<cfelseif\b", tag, re.I):
+                current_cond = strip_outer_cf_tag(tag, "cfelseif")
+            else:
+                current_cond = None
+            buf = []
+            i = tag_end
+            continue
+        buf.append(rest[i])
+        i += 1
+    branches.append((current_cond, _render_inline_fragment("".join(buf))))
+
+    parts = []
+    for idx, (branch_cond, body) in enumerate(branches):
+        body = body.strip()
+        if branch_cond is None:
+            parts.append(f"else {body}".strip())
+        elif idx == 0:
+            parts.append(f"if ({branch_cond}) {body}".strip())
+        else:
+            parts.append(f"else if ({branch_cond}) {body}".strip())
+    return " ".join(p for p in parts if p)
+
+
+def describe_inline_cf_blocks(tag_str):
+    """Describe <cfif> attribute logic embedded inside an HTML tag."""
+    notes = []
+    i = 0
+    n = len(tag_str)
+    while i < n:
+        m = re.search(r"<cfif\b", tag_str[i:], re.I)
+        if not m:
+            break
+        start = i + m.start()
+        end = _consume_cf_tag_span(tag_str, start, n)
+        if end <= start:
+            break
+        notes.append(_summarize_cfif_block(tag_str[start:end]))
+        i = end
+    return [note for note in notes if note]
+
 
 def scan_tokens(code):
     n = len(code)
@@ -82,39 +249,26 @@ def scan_tokens(code):
 
             # 3. CFML & HTML UI tags (track quotes ONLY inside the tag)
             tm = re.match(
-                r"</?(cf\w+|form|input|select|textarea|button|table|tr|th|td|label|h[1-6]|div|span|body|title|meta|link|hr|iframe|a)\b",
+                r"</?(cf\w+|form|input|select|option|textarea|button|table|tr|th|td|label|h[1-6]|div|span|body|title|meta|link|hr|iframe|a)\b",
                 code[i:],
                 re.I,
             )
             if tm:
-                j = i + tm.end()
-                quote = None
-                in_hash = False
-                paren_depth = 0
-                while j < n:
-                    c2 = code[j]
-                    if quote:
-                        if c2 == quote:
-                            if j + 1 < n and code[j + 1] == quote:
-                                j += 2
-                                continue
-                            quote = None
-                    else:
-                        if c2 in ('"', "'"):
-                            quote = c2
-                        elif c2 == "#":
-                            in_hash = not in_hash
-                        elif c2 == "(":
-                            paren_depth += 1
-                        elif c2 == ")":
-                            paren_depth = max(0, paren_depth - 1)
-                        elif c2 == ">" and not in_hash and paren_depth == 0:
-                            j += 1
-                            break
-                    j += 1
+                j = _consume_markup_tag(code, i, n)
                 tag_name_low = tm.group(1).lower()
                 kind = "cf_tag" if tag_name_low.startswith("cf") else "html_tag"
                 raw_tag = code[i:j]
+
+                # <option ...>Label</option> — keep the label with the tag when it has no nested markup.
+                if kind == "html_tag" and not raw_tag.startswith("</") and tag_name_low == "option":
+                    body_m = re.match(r"([^<]*)</option\s*>", code[j:], re.I | re.S)
+                    if body_m:
+                        inner_txt = clean_expr(body_m.group(1))
+                        if inner_txt:
+                            raw_tag = f"{raw_tag}__TEXT__{inner_txt}"
+                        yield (kind, raw_tag)
+                        i = j + body_m.end()
+                        continue
 
                 # Capture inner text for text-bearing display tags (e.g., <title>Notices</title>, <span>Notices</span>)
                 if not raw_tag.startswith("</") and tag_name_low in ("title", "span", "label", "th", "td", "h1", "h2", "h3", "h4", "h5", "h6"):
@@ -152,6 +306,7 @@ def generate_pseudocode_and_story(code_block, name, kind="function", url_vars=No
     mutated_props = set()
     has_return = False
     indent = 0
+    cfoutput_query_depth = 0
 
     def add_step(text, level=None):
         lvl = indent if level is None else max(0, level)
@@ -211,6 +366,10 @@ def generate_pseudocode_and_story(code_block, name, kind="function", url_vars=No
                         indent = max(0, indent - 1)
                         add_step("break;")
                     elif tname in ("if", "loop", "switch", "try", "transaction"):
+                        indent = max(0, indent - 1)
+                        add_step("}")
+                    elif tname == "output" and cfoutput_query_depth:
+                        cfoutput_query_depth -= 1
                         indent = max(0, indent - 1)
                         add_step("}")
                     continue
@@ -306,6 +465,7 @@ def generate_pseudocode_and_story(code_block, name, kind="function", url_vars=No
                     if "query" in attrs:
                         add_step(f"for (Row row : {attrs.get('query')}) {{ // <cfoutput query>")
                         indent += 1
+                        cfoutput_query_depth += 1
                     else:
                         add_step("// Render dynamic <cfoutput> block")
             elif tkind == "cfscript":
@@ -322,59 +482,69 @@ def generate_pseudocode_and_story(code_block, name, kind="function", url_vars=No
                 if not hm:
                     continue
                 hname = hm.group(1)
-                hattrs = parse_tag_attrs(raw)
+                cond_notes = describe_inline_cf_blocks(raw)
+                cond_txt = "".join(f" [{note}]" for note in cond_notes)
+                hattrs = parse_tag_attrs(strip_inline_cf_blocks(raw))
                 txt_note = f': "{inner_text}"' if inner_text else ""
 
+                def add_html_step(text, suffix=cond_txt):
+                    add_step(f"{text}{suffix}" if suffix else text)
+
                 if hname == "title":
-                    add_step(f"RENDER page <title>{txt_note}")
+                    add_html_step(f"RENDER page <title>{txt_note}")
                 elif hname == "body":
                     onload = hattrs.get("onload", "")
-                    add_step("RENDER <body>" + (f" -> onLoad: {onload}" if onload else ""))
+                    add_html_step("RENDER <body>" + (f" -> onLoad: {onload}" if onload else ""))
                 elif hname == "meta":
                     mname = hattrs.get("name") or hattrs.get("http-equiv") or ""
                     mval = hattrs.get("content", "")
                     if mname:
-                        add_step(f'RENDER <meta> {mname} = "{mval}"')
+                        add_html_step(f'RENDER <meta> {mname} = "{mval}"')
                 elif hname == "link":
                     href = hattrs.get("href", "")
                     if href:
-                        add_step(f"INCLUDE stylesheet -> '{href}'")
+                        add_html_step(f"INCLUDE stylesheet -> '{href}'")
                 elif hname == "span":
                     scls = hattrs.get("id") or hattrs.get("class") or ""
                     if scls or inner_text:
-                        add_step(f"RENDER span '{scls}'{txt_note}")
+                        add_html_step(f"RENDER span '{scls}'{txt_note}")
                 elif hname == "form":
                     fid = hattrs.get("id") or hattrs.get("name") or ""
-                    add_step(f"RENDER form '{fid}' -> {hattrs.get('method', 'GET').upper()} {hattrs.get('action', 'self')}")
+                    add_html_step(f"RENDER form '{fid}' -> {hattrs.get('method', 'GET').upper()} {hattrs.get('action', 'self')}")
                 elif hname in ("input", "select", "textarea"):
                     itype = hattrs.get("type", hname).lower()
                     fname = hattrs.get("name") or hattrs.get("id") or "unnamed"
                     fval = hattrs.get("value", "")
                     val_note = f" = {fval}" if fval else ""
-                    add_step(f"RENDER UI field ({itype}): '{fname}'{val_note}")
+                    add_html_step(f"RENDER UI field ({itype}): '{fname}'{val_note}")
+                elif hname == "option":
+                    oval = hattrs.get("value") or hattrs.get("id") or "option"
+                    add_html_step(f"RENDER UI field (option): '{oval}'{txt_note}")
                 elif hname == "button":
                     bname = hattrs.get("id") or hattrs.get("name") or "button"
-                    add_step(f"RENDER button ({hattrs.get('type', 'button')}): '{bname}'")
+                    add_html_step(f"RENDER button ({hattrs.get('type', 'button')}): '{bname}'")
                 elif hname == "table":
                     tid = hattrs.get("id") or hattrs.get("class") or "dataTable"
-                    add_step(f"RENDER HTML table '{tid}'")
+                    add_html_step(f"RENDER HTML table '{tid}'")
                 elif hname == "tr":
-                    add_step("RENDER table row")
+                    add_html_step("RENDER table row")
                 elif hname in ("th", "td"):
-                    add_step(f"RENDER table cell ({hname.upper()}){txt_note}")
+                    add_html_step(f"RENDER table cell ({hname.upper()}){txt_note}")
                 elif hname.startswith("h") and len(hname) == 2:
-                    add_step(f"RENDER heading ({hname.upper()}){txt_note}")
+                    add_html_step(f"RENDER heading ({hname.upper()}){txt_note}")
                 elif hname == "label":
                     for_id = hattrs.get("for", "")
-                    add_step(f"RENDER label" + (f" for '{for_id}'" if for_id else "") + txt_note)
+                    add_html_step(f"RENDER label" + (f" for '{for_id}'" if for_id else "") + txt_note)
                 elif hname == "div":
                     did = hattrs.get("id") or hattrs.get("class") or ""
                     if did:
-                        add_step(f"RENDER section '{did}'")
+                        add_html_step(f"RENDER section '{did}'")
+                    elif cond_notes:
+                        add_html_step(f"RENDER section '{hname}'")
                 elif hname == "iframe":
-                    add_step(f"RENDER iframe -> '{hattrs.get('src', '')}'")
+                    add_html_step(f"RENDER iframe -> '{hattrs.get('src', '')}'")
                 elif hname == "a" and hattrs.get("href") and not hattrs.get("href").startswith("#"):
-                    add_step(f"RENDER link -> '{hattrs.get('href')}'")
+                    add_html_step(f"RENDER link -> '{hattrs.get('href')}'")
     else:
         process_cfscript_text(cleaned)
 

@@ -17,9 +17,9 @@ SPACE_KEY = "Dev"
 EMAIL = "timothy.farrar@orhp.com"
 API_TOKEN = os.environ.get("CONFLUENCE_API_TOKEN", "your-api-token")
 ROOT_PARENT_ID = "3579248641"  # ID of the top-level Confluence page to nest under
-SOURCE_DIR = r"C:\path\to\your\generated_docs"
+SOURCE_DIR = "generated_docs"
 DRY_RUN = True  # Set to False when ready to actually create pages in Confluence
-DRY_RUN_OUTPUT_DIR = r"C:\path\to\your\dry_run_preview"
+DRY_RUN_OUTPUT_DIR = "dry_run_preview"
 # =================================================
 # =================================================
 

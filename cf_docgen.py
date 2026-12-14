@@ -218,5 +218,6 @@ if __name__ == "__main__":
     except Exception:
         err_text = traceback.format_exc()
         print(f"[cf_docgen] FATAL ERROR:\n{err_text}", file=sys.stderr, flush=True)
-        Path(r"C:\tools\cf_docgen_error.log").write_text(err_text, encoding="utf-8")
+        error_log = Path(__file__).resolve().parent / "cf_docgen_error.log"
+        error_log.write_text(err_text, encoding="utf-8")
         sys.exit(1)
