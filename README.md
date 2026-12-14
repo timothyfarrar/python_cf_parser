@@ -1,0 +1,102 @@
+# ColdFusion API inference
+
+`cf_api.py` reads a server-rendered ColdFusion file and proposes the HTTP endpoints a JavaScript app would call instead. It looks at URL and form inputs, queries, stored procedures, and form posts, then separates the data loaded on page render from the writes the form performs.
+
+The file is usually a `.cfm`. A `.cfc` works too.
+
+## Run it
+
+From this directory:
+
+```bash
+python3 cf_api.py page.cfm
+python3 cf_api.py page.cfm --json
+```
+
+On Windows, use `python` in place of `python3`.
+
+`--json` prints the same report as JSON (`inputs`, `dataAccess`, `endpoints`, `notes`).
+
+## What it proposes
+
+An edit page that loads one row and posts a change becomes two calls:
+
+```text
+GET /items/{id}
+  Load one row from items for the page.
+  Path: id (integer, default 0, url.id)
+  Returns: item: id, title, status
+
+PUT /items/{id}
+  Update the row in items from the form.
+  Path: id (integer, default 0, url.id)
+  Body: title (string, form.title)
+```
+
+The path comes from the main query's table. `items` stays `items`. An id-style URL parameter that query uses (`id`, `itemId`) becomes `/{id}`. Other URL parameters, and form fields a search form actually filters on, become the query string.
+
+Writes follow the SQL verb: `INSERT` is `POST`, `UPDATE` is `PUT`, `DELETE` is `DELETE`. An insert and an update of the same table are two endpoints that share the form body. Submit buttons are left off the body.
+
+A lookup that does not use the page id, such as a status dropdown, stays on the page GET and is marked so it can become its own GET later.
+
+Relative `cfinclude` files are read in, so a query that lives in an include still counts. A `<cflocation>` is reported as a redirect. A `<cfhttp>` stays a server-side call. `session` is reported as data the API should load from a credential.
+
+On a `.cfc`, public functions become their own endpoints. On a `.cfm`, only `access="remote"` functions do. Private functions are skipped.
+
+## VS Code task
+
+Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette.
+
+```json
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Infer API endpoints",
+      "type": "shell",
+      "command": "python3",
+      "args": [
+        "cf_api.py",
+        "${file}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/python_cf_parser"
+      },
+      "windows": {
+        "command": "python"
+      },
+      "group": "build",
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Infer API endpoints (JSON)",
+      "type": "shell",
+      "command": "python3",
+      "args": [
+        "cf_api.py",
+        "${file}",
+        "--json"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/python_cf_parser"
+      },
+      "windows": {
+        "command": "python"
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "clear": true
+      },
+      "problemMatcher": []
+    }
+  ]
+}
+```
+
+`${file}` is the file open in the editor. The working directory is `python_cf_parser` so `cf_api.py` can import the parser next to it. The report opens in the Terminal panel.
