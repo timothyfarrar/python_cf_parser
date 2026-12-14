@@ -2234,8 +2234,10 @@ def analyze_file(path):
 
 def markdown_path(source, out=None):
     source_path = Path(source)
+    docs = source_path.parent / "docs"
     if not out:
-        return source_path.with_name(source_path.stem + ".api.md")
+        docs.mkdir(parents=True, exist_ok=True)
+        return docs / (source_path.stem + ".api.md")
     dest = Path(out)
     if out.endswith(("/", "\\")) or dest.is_dir():
         dest.mkdir(parents=True, exist_ok=True)

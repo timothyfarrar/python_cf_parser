@@ -12,7 +12,7 @@ From this directory:
 python3 cf_api.py page.cfm
 ```
 
-That writes `page.api.md` next to `page.cfm`. `--out report.md` chooses another file, and a directory writes `<name>.api.md` inside it. `--stdout` prints the markdown instead of writing a file. `--json` prints the same report as JSON.
+That writes `docs/page.api.md` in the same folder as `page.cfm`. `--out report.md` chooses another file, and a directory writes `<name>.api.md` inside it. `--stdout` prints the markdown instead of writing a file. `--json` prints the same report as JSON.
 
 On Windows, use `python` in place of `python3`.
 
@@ -48,7 +48,7 @@ On a `.cfc`, public functions become their own endpoints. On a `.cfm`, only `acc
 
 ## VS Code task
 
-Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The task writes `<filename>.api.md` beside the file you have open.
+Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The task writes `docs/<filename>.api.md` in the folder that holds the file you have open.
 
 ```json
 {
