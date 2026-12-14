@@ -11,6 +11,7 @@ and proposes the endpoints a JavaScript app would call instead.
 """
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -81,6 +82,17 @@ _SQL_TYPES = {
     "date": "date",
 }
 _READ_WORDS = {"get", "list", "fetch", "find", "load", "read", "search", "select"}
+_SKIP_CALLS = {
+    "isdefined", "structkeyexists", "structkeyarray", "structkeylist", "len",
+    "arraylen", "listlen", "queryexecute", "createobject", "new", "listfind",
+    "listfindnocase", "listcontains", "listcontainsnocase", "refind",
+    "refindnocase", "find", "findnocase", "trim", "ltrim", "rtrim", "val",
+    "iif", "evaluate", "writeoutput", "writedump", "setvariable", "getvariable",
+    "structnew", "arraynew", "arrayappend", "listappend", "dateformat",
+    "timeformat", "now", "replace", "replacenocase", "rereplace", "left",
+    "right", "mid", "ucase", "lcase", "hash", "if", "while", "for", "switch",
+    "function", "return", "elseif",
+}
 _CREATE_WORDS = {"create", "add", "insert", "new"}
 _UPDATE_WORDS = {"update", "edit", "set"}
 _DELETE_WORDS = {"delete", "remove", "destroy"}
@@ -1327,6 +1339,7 @@ def analyze_source(content, source_name="page.cfm"):
         if name == "cfinvoke" and not event["close"]:
             op = _invoke_op(event["raw"], attrs, False, inputs, defaults, types)
             if event["raw"].rstrip().endswith("/>"):
+                _mark_call_candidate(op)
                 _record(op)
             else:
                 invokes.append(op)
@@ -1335,7 +1348,9 @@ def analyze_source(content, source_name="page.cfm"):
             _add_invoke_argument(invokes[-1], event["raw"], inputs, defaults, types)
             continue
         if name == "cfinvoke" and event["close"] and invokes:
-            _record(invokes.pop())
+            op = invokes.pop()
+            _mark_call_candidate(op)
+            _record(op)
             continue
 
         if name in ("cfinsert", "cfupdate") and not event["close"]:
@@ -1387,6 +1402,14 @@ def analyze_source(content, source_name="page.cfm"):
             "and the API should load that user on the server."
         )
 
+    for call in _collect_calls(content):
+        for arg in call.get("arguments") or []:
+            _remember(inputs, defaults, types, arg["scope"], arg["var"])
+        if call.get("hint") and call.get("via") != "cfinvoke":
+            data_ops.append(call["op"])
+        elif not call.get("hint"):
+            review.append(call["review"])
+
     page_inputs = [
         row for row in inputs.values()
         if not (row["scope"] == "form" and row["name"].lower() in _MODE_PARAMS)
@@ -1396,9 +1419,15 @@ def analyze_source(content, source_name="page.cfm"):
     def _scoped_write(op):
         return any(_action_method(action, has_id) for action in op.get("actions") or [])
 
+    list_ops = [
+        op for op in data_ops
+        if op["kind"] == "read" and re.match(r"(list|search)", op.get("method") or "", re.I)
+    ]
+    list_ids = {id(op) for op in list_ops}
     reads = [
         op for op in data_ops
         if op["kind"] == "read" and not op["on_submit"] and not _scoped_write(op)
+        and not op.get("call_candidate") and id(op) not in list_ids
     ]
     submit_reads = [op for op in data_ops if op["kind"] == "read" and op["on_submit"]]
     writes = [op for op in data_ops if op["kind"] == "write"]
@@ -1416,7 +1445,9 @@ def analyze_source(content, source_name="page.cfm"):
 
     foreign_post = _foreign_form(forms, source_name) and not writes and not action_only
     endpoints = []
-    if reads or (page_inputs and not writes and not action_only and not foreign_post):
+    for op in list_ops:
+        endpoints.append(_list_endpoint(op, defaults, types, source_name))
+    if reads or (page_inputs and not writes and not action_only and not foreign_post and not list_ops):
         endpoints.append(_read_endpoint(
             reads, page_inputs, defaults, types, output_queries, source_name,
             include_form_filters=not writes and not action_only,
@@ -1498,6 +1529,7 @@ def _invoke_op(raw, attrs, on_submit, inputs, defaults, types):
         "types": {},
         "on_submit": on_submit,
         "source": "cfinvoke",
+        "passes_scope": bool(re.search(r"\b(form|url)\b", attrs.get("argumentcollection", ""), re.I)),
     }
 
 
@@ -1513,6 +1545,244 @@ def _add_invoke_argument(op, raw, inputs, defaults, types):
         op["binds"].append(bind)
     if scope == "form" and var not in op["set_columns"]:
         op["set_columns"].append(var)
+
+
+def _mark_call_candidate(op):
+    """A method call that forwards several request values, and whose name is not already get/save/delete."""
+    hint = _verb_from_name(op.get("method") or "")
+    request_binds = [
+        bind for bind in op.get("binds") or []
+        if _split_bind(bind)[0] in ("url", "form")
+    ]
+    if not hint and (len(request_binds) >= 2 or op.get("passes_scope")):
+        op["call_candidate"] = True
+
+
+def _args_from_text(text):
+    args = []
+    seen = set()
+    named_spans = []
+    named = re.compile(
+        r"([A-Za-z_][\w]*)\s*=\s*(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)",
+        re.I,
+    )
+    for match in named.finditer(text or ""):
+        named_spans.append(match.span())
+        key = (match.group(2).lower(), match.group(3).lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        args.append({
+            "name": match.group(1),
+            "var": match.group(3),
+            "scope": match.group(2).lower(),
+            "source": "{}.{}".format(match.group(2).lower(), match.group(3)),
+        })
+    for match in _SCOPE_REF.finditer(text or ""):
+        if any(start <= match.start() < end for start, end in named_spans):
+            continue
+        key = (match.group(1).lower(), match.group(2).lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        args.append({
+            "name": match.group(2),
+            "var": match.group(2),
+            "scope": match.group(1).lower(),
+            "source": "{}.{}".format(match.group(1).lower(), match.group(2)),
+        })
+    return args
+
+
+def _passes_request_scope(text):
+    return bool(re.search(
+        r"argumentCollection\s*=\s*#?\s*(form|url)\b|(?:^|,)\s*(form|url)\s*(?:,|$)",
+        text or "",
+        re.I,
+    ))
+
+
+def _call_http_method(name, arguments):
+    http = _verb_from_name(name)
+    has_id = any(_is_id_name(arg["name"]) or _is_id_name(arg["var"]) for arg in arguments)
+    if http == "POST" and has_id and re.match(r"(save|update|edit)", name or "", re.I):
+        return "PUT"
+    return http
+
+
+def _call_resource(component, name):
+    leaf = (component or "").split(".")[-1]
+    return _resource_from_file(leaf) or _resource_from_file(name) or _kebab(name) or "resource"
+
+
+def _call_path(component, name, arguments, http):
+    resource = _call_resource(component, name)
+    path = "/" + resource
+    ident = ""
+    for arg in arguments:
+        if _is_id_name(arg["name"]):
+            ident = arg["name"]
+            break
+        if _is_id_name(arg["var"]):
+            ident = arg["var"]
+            break
+    listing = bool(re.match(r"(list|search)", name or "", re.I))
+    if ident and http in {"GET", "PUT", "PATCH", "DELETE"} and not listing:
+        path += "/{" + ident + "}"
+    elif ident and http == "POST" and not re.match(r"(create|add|insert|new)", name or "", re.I):
+        path += "/{" + ident + "}"
+    slug = _kebab(name)
+    if slug and slug != resource and http not in {"GET", "PUT", "DELETE"}:
+        path += "/" + slug
+    elif slug and slug != resource and http in {"GET", "PUT", "DELETE"} and not re.match(
+        r"(get|list|fetch|find|load|read|search|update|edit|save|delete|remove)", name or "", re.I
+    ):
+        path += "/" + slug
+    return path
+
+
+def _call_op(component, name, arguments, http):
+    verb = {"GET": "SELECT", "POST": "INSERT", "PUT": "UPDATE", "DELETE": "DELETE"}.get(http, "INVOKE")
+    return {
+        "kind": "write" if http in {"POST", "PUT", "DELETE"} else "read",
+        "verb": verb,
+        "name": name,
+        "method": name,
+        "component": component,
+        "table": "",
+        "columns": [],
+        "set_columns": [arg["name"] for arg in arguments],
+        "binds": ["{}.{}".format(arg["scope"], arg["var"]) for arg in arguments],
+        "types": {},
+        "on_submit": http != "GET",
+        "source": "call",
+        "arguments": arguments,
+    }
+
+
+def _calls_in_script(text):
+    found = []
+    for match in re.finditer(r"\b([A-Za-z_][\w.]*)\s*\(", text or ""):
+        target = match.group(1)
+        leaf = target.split(".")[-1]
+        if leaf.lower() in _SKIP_CALLS or leaf.lower() in {"url", "form"}:
+            continue
+        before = text[max(0, match.start() - 24):match.start()]
+        if re.search(r"\bfunction\s*$", before, re.I):
+            continue
+        args_text, end = _read_wrapped(text, match.end() - 1, "(", ")")
+        if not args_text:
+            continue
+        inner = args_text[1:-1] if args_text.endswith(")") else args_text[1:]
+        arguments = _args_from_text(inner)
+        if len(arguments) < 2 and not _passes_request_scope(inner):
+            continue
+        component = target[:-(len(leaf) + 1)] if "." in target else ""
+        http = _call_http_method(leaf, arguments)
+        code = _clip_code(text[match.start():end])
+        display = "{}.{}".format(component, leaf) if component else leaf
+        found.append({
+            "via": "script",
+            "hint": http,
+            "arguments": arguments,
+            "op": _call_op(component, leaf, arguments, http or "POST"),
+            "review": {
+                "kind": "call",
+                "source": display,
+                "name": leaf,
+                "scope": "call",
+                "checks": [],
+                "code": code,
+                "suggestedMethod": http or "POST",
+                "suggestedPath": _call_path(component, leaf, arguments, http or "POST"),
+                "when": "{} is called".format(display),
+                "arguments": arguments,
+            },
+        })
+    return found
+
+
+def _collect_calls(text):
+    found = []
+    pending = None
+    pending_start = None
+    for event in _walk(text or ""):
+        name = event["name"]
+        if name == "cffunction" and not event["close"] and event.get("body"):
+            found.extend(_collect_calls(event["body"]))
+            continue
+        if name == "cfscript" and not event["close"]:
+            found.extend(_calls_in_script(event["body"]))
+            continue
+        if name == "cfset" and not event["close"]:
+            found.extend(_calls_in_script(event["raw"]))
+            continue
+        if name == "cfinvoke" and not event["close"]:
+            attrs = event["attrs"]
+            method = attrs.get("method", "")
+            component = attrs.get("component", "")
+            arguments = _args_from_text(event["raw"])
+            passes = bool(re.search(r"\b(form|url)\b", attrs.get("argumentcollection", ""), re.I))
+            pending = {
+                "method": method,
+                "component": component,
+                "arguments": arguments,
+                "passes": passes,
+            }
+            pending_start = event["pos"]
+            if event["raw"].rstrip().endswith("/>"):
+                found.extend(_finish_invoke_call(text, pending, pending_start, event["end"]))
+                pending = None
+            continue
+        if name == "cfinvokeargument" and pending is not None:
+            extra = _args_from_text(event["raw"])
+            given = event["attrs"].get("name")
+            if given:
+                for arg in extra:
+                    arg["name"] = given
+            pending["arguments"].extend(extra)
+            continue
+        if name == "cfinvoke" and event["close"] and pending is not None:
+            found.extend(_finish_invoke_call(text, pending, pending_start, event["end"]))
+            pending = None
+            continue
+    return found
+
+
+def _finish_invoke_call(text, pending, start, end):
+    arguments = []
+    seen = set()
+    for arg in pending["arguments"]:
+        key = (arg["scope"], arg["var"].lower(), arg["name"].lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        arguments.append(arg)
+    if len(arguments) < 2 and not pending["passes"]:
+        return []
+    http = _call_http_method(pending["method"], arguments)
+    leaf = pending["method"] or "call"
+    component = pending["component"]
+    display = "{}.{}".format(component, leaf) if component else leaf
+    code = _clip_code(text[start:end]) if start is not None else display
+    return [{
+        "via": "cfinvoke",
+        "hint": http,
+        "arguments": arguments,
+        "op": _call_op(component, leaf, arguments, http or "POST"),
+        "review": {
+            "kind": "call",
+            "source": display,
+            "name": leaf,
+            "scope": "call",
+            "checks": [],
+            "code": code,
+            "suggestedMethod": http or "POST",
+            "suggestedPath": _call_path(component, leaf, arguments, http or "POST"),
+            "when": "{} is called".format(display),
+            "arguments": arguments,
+        },
+    }]
 
 
 def _public_input(row, defaults, types):
@@ -1590,6 +1860,51 @@ def _id_binds(binds):
     return found
 
 
+def _place_params(method, path, params):
+    """Path for a specific resource, query string for a list, body for POST and PUT."""
+    method = (method or "GET").upper()
+    path_params = []
+    query_params = []
+    body = []
+    used = set()
+    by_name = {}
+    ordered = []
+    for param in params or []:
+        key = (param.get("name") or "").lower()
+        if not key or key in by_name or key in _MODE_PARAMS:
+            continue
+        by_name[key] = param
+        ordered.append(param)
+    for name in re.findall(r"\{([A-Za-z_][\w]*)\}", path or ""):
+        item = by_name.get(name.lower()) or {"name": name, "source": name}
+        if item["name"].lower() in used:
+            continue
+        used.add(item["name"].lower())
+        path_params.append(item)
+    for param in ordered:
+        if param["name"].lower() in used:
+            continue
+        used.add(param["name"].lower())
+        if method in {"POST", "PUT", "PATCH"}:
+            body.append(param)
+        elif method == "GET":
+            query_params.append(param)
+    return path_params, query_params, body
+
+
+def _apply_param_slots(endpoint, method, path, params):
+    path_params, query_params, body = _place_params(method, path, params)
+    endpoint["pathParams"] = path_params
+    if query_params:
+        endpoint["queryParams"] = query_params
+    else:
+        endpoint.pop("queryParams", None)
+    if body:
+        endpoint["body"] = body
+    else:
+        endpoint.pop("body", None)
+
+
 def _read_endpoint(reads, page_inputs, defaults, types, output_queries, source_name, include_form_filters, forms):
     url_inputs = [row for row in page_inputs if row["scope"] == "url"]
     form_inputs = [row for row in page_inputs if row["scope"] == "form"]
@@ -1598,7 +1913,9 @@ def _read_endpoint(reads, page_inputs, defaults, types, output_queries, source_n
     for op in reads:
         bind_types.update(op.get("types") or {})
 
-    if primary and primary.get("verb") == "SELECT":
+    if primary and re.match(r"(list|search)", primary.get("method") or "", re.I):
+        id_pairs = []
+    elif primary and primary.get("verb") == "SELECT":
         id_pairs = _id_binds(primary.get("binds") or [])
     elif primary:
         id_pairs = _id_binds([bind for op in reads for bind in op.get("binds") or []])
@@ -1613,28 +1930,40 @@ def _read_endpoint(reads, page_inputs, defaults, types, output_queries, source_n
         path_params.append(_typed(ident, scope, defaults, types, bind_types))
 
     used_ids = {param["name"].lower() for param in path_params}
+    bound_url = set()
+    for op in reads:
+        for bind in op.get("binds") or []:
+            scope, var = _split_bind(bind)
+            if scope == "url":
+                bound_url.add(var.lower())
     query_params = []
     for row in url_inputs:
         if row["name"].lower() in used_ids or row["name"].lower() in _MODE_PARAMS:
             continue
+        if bound_url and row["name"].lower() not in bound_url:
+            continue
         query_params.append(_typed(row["name"], "url", defaults, types, bind_types))
 
     search_form = any((form.get("method") or "").lower() == "get" for form in forms)
-    if include_form_filters:
-        bound_form = set()
-        for op in reads:
-            for bind in op.get("binds") or []:
-                scope, var = _split_bind(bind)
-                if scope == "form":
-                    bound_form.add(var.lower())
-        for row in form_inputs:
-            if row["name"].lower() in _MODE_PARAMS:
-                continue
-            if bound_form and row["name"].lower() not in bound_form and not search_form:
-                continue
-            if not bound_form and not search_form:
-                continue
+    bound_form = set()
+    for op in reads:
+        for bind in op.get("binds") or []:
+            scope, var = _split_bind(bind)
+            if scope == "form":
+                bound_form.add(var.lower())
+    for row in form_inputs:
+        if row["name"].lower() in _MODE_PARAMS:
+            continue
+        if row["name"].lower() in bound_form:
             query_params.append(_typed(row["name"], "form", defaults, types, bind_types))
+            continue
+        if not include_form_filters:
+            continue
+        if bound_form and not search_form:
+            continue
+        if not bound_form and not search_form:
+            continue
+        query_params.append(_typed(row["name"], "form", defaults, types, bind_types))
 
     response = {}
     for op in reads:
@@ -1668,14 +1997,38 @@ def _read_endpoint(reads, page_inputs, defaults, types, output_queries, source_n
         "method": "GET",
         "path": path,
         "summary": summary,
-        "pathParams": path_params,
-        "queryParams": query_params,
         "response": response,
         "evidence": [
             f"{op.get('source', 'query')} {op.get('name', '')}".strip()
             for op in reads
         ] or ["page inputs"],
     }
+    _apply_param_slots(endpoint, "GET", path, path_params + query_params)
+    return endpoint
+
+
+def _list_endpoint(op, defaults, types, source_name):
+    resource = _resource_for(op, source_name)
+    path = "/" + (resource or "resource")
+    params = []
+    for arg in op.get("arguments") or []:
+        item = _typed(arg["var"], arg["scope"], defaults, types, op.get("types") or {})
+        item["name"] = arg["name"]
+        item["source"] = arg["source"]
+        params.append(item)
+    if not params:
+        for bind in op.get("binds") or []:
+            scope, var = _split_bind(bind)
+            if scope in ("url", "form"):
+                params.append(_typed(var, scope, defaults, types, op.get("types") or {}))
+    called = "{}.{}".format(op.get("component"), op.get("method")).strip(".")
+    endpoint = {
+        "method": "GET",
+        "path": path,
+        "summary": "List {} from {}.".format(resource, called or resource),
+        "operations": ["LIST {}".format(resource)],
+    }
+    _apply_param_slots(endpoint, "GET", path, params)
     return endpoint
 
 
@@ -1716,42 +2069,51 @@ def _write_endpoints(writes, page_inputs, defaults, types, submit_reads, source_
                 if _is_row_id(row["name"], resource):
                     id_pairs.append((row["scope"], row["name"]))
                     break
+            for arg in op.get("arguments") or []:
+                ident = arg["name"] if _is_id_name(arg["name"]) else ""
+                if not ident and _is_id_name(arg["var"]):
+                    ident = arg["var"]
+                if ident and ident.lower() not in {pair[1].lower() for pair in id_pairs}:
+                    id_pairs.append((arg["scope"], ident))
         path = "/" + resource
-        path_params = []
-        id_names = set()
         if method != "POST":
-            for scope, ident in id_pairs:
+            for _scope, ident in id_pairs:
                 path += "/{" + ident + "}"
-                path_params.append(_typed(ident, scope, defaults, types, bind_types))
-                id_names.add(ident.lower())
 
-        candidates = []
-        if op.get("verb") == "INSERT":
-            for col in op.get("columns") or []:
-                if re.fullmatch(r"[A-Za-z_]\w*", col):
-                    candidates.append(col)
-        candidates.extend(op.get("set_columns") or [])
-        for bind in binds:
-            scope, var = _split_bind(bind)
-            if scope == "form":
-                candidates.append(var)
-        if not candidates and op.get("verb") != "DELETE":
-            candidates = [row["name"] for row in form_inputs]
-
-        body = []
-        body_seen = set()
-        for name in candidates:
+        params = []
+        if op.get("arguments"):
+            for arg in op["arguments"]:
+                item = _typed(arg["var"], arg["scope"], defaults, types, bind_types)
+                item["name"] = arg["name"]
+                item["source"] = arg["source"]
+                params.append(item)
+        else:
             trigger_names = {
                 action["name"].lower()
                 for action in (op.get("actions") or [])
                 if action.get("kind") == "presence"
             }
-            if name.lower() in body_seen or name.lower() in _MODE_PARAMS or name.lower() in trigger_names:
-                continue
-            if name.lower() in id_names and method != "POST":
-                continue
-            body_seen.add(name.lower())
-            body.append(_typed(name, "form", defaults, types, bind_types))
+            candidates = []
+            if op.get("verb") == "INSERT":
+                for col in op.get("columns") or []:
+                    if re.fullmatch(r"[A-Za-z_]\w*", col):
+                        candidates.append((col, "form"))
+            for col in op.get("set_columns") or []:
+                candidates.append((col, "form"))
+            for bind in binds:
+                scope, var = _split_bind(bind)
+                if scope in ("url", "form"):
+                    candidates.append((var, scope))
+            if not candidates and op.get("verb") != "DELETE":
+                candidates = [(row["name"], row["scope"]) for row in form_inputs]
+            for scope, ident in id_pairs:
+                candidates.append((ident, scope))
+            seen_names = set()
+            for name, scope in candidates:
+                if name.lower() in seen_names or name.lower() in _MODE_PARAMS or name.lower() in trigger_names:
+                    continue
+                seen_names.add(name.lower())
+                params.append(_typed(name, scope, defaults, types, bind_types))
 
         verb = {"POST": "INSERT", "PUT": "UPDATE", "DELETE": "DELETE"}.get(method, op.get("verb") or "write")
         table = op.get("table") or resource
@@ -1773,10 +2135,9 @@ def _write_endpoints(writes, page_inputs, defaults, types, submit_reads, source_
             "method": method,
             "path": path,
             "summary": summary,
-            "pathParams": path_params,
-            "body": body,
             "operations": [f"{verb} {table}".strip()],
         }
+        _apply_param_slots(endpoint, method, path, params)
         triggers = _trigger_list(op.get("actions"))
         if triggers:
             endpoint["triggeredBy"] = triggers
@@ -1821,12 +2182,11 @@ def _action_endpoints(groups, page_inputs, defaults, types, resource, has_id, ex
                     path_params.append(_typed(row["name"], row["scope"], defaults, types, {}))
                     break
         skip = {trigger["source"].split(".")[-1].lower() for trigger in triggers}
-        body = []
-        if method != "DELETE":
-            for row in form_inputs:
-                if row["name"].lower() in _MODE_PARAMS or row["name"].lower() in skip:
-                    continue
-                body.append(_typed(row["name"], "form", defaults, types, {}))
+        params = []
+        for row in url_inputs + form_inputs:
+            if row["name"].lower() in _MODE_PARAMS or row["name"].lower() in skip:
+                continue
+            params.append(_typed(row["name"], row["scope"], defaults, types, {}))
         phrase = " or ".join(trigger["when"] for trigger in triggers)
         if method == "DELETE":
             verb = "Delete the row"
@@ -1840,12 +2200,10 @@ def _action_endpoints(groups, page_inputs, defaults, types, resource, has_id, ex
             "method": method,
             "path": path,
             "summary": "{} when {}.".format(verb, phrase),
-            "pathParams": path_params,
             "triggeredBy": triggers,
             "operations": ["{} {}".format(method, resource or "resource")],
         }
-        if body:
-            endpoint["body"] = body
+        _apply_param_slots(endpoint, method, path, path_params + params)
         endpoints.append(endpoint)
     return endpoints
 
@@ -1904,6 +2262,13 @@ def _review_candidates(review, endpoints, page_inputs, resource, has_id):
     found = []
     seen = set()
     for item in review:
+        if item.get("kind") == "call":
+            key = ("call", item.get("code", "").strip().lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(item)
+            continue
         interesting = []
         for check in item.get("checks") or []:
             name = check["name"].lower()
@@ -1946,6 +2311,21 @@ def _review_candidates(review, endpoints, page_inputs, resource, has_id):
 
 
 _HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+
+
+def _params_for_assignment(report, item):
+    if item.get("arguments"):
+        return [
+            {"name": arg["name"], "source": arg.get("source") or arg["name"]}
+            for arg in item["arguments"]
+        ]
+    skip = {(item.get("name") or "").lower()}
+    params = []
+    for row in report["inputs"]["url"] + report["inputs"]["form"]:
+        if row["name"].lower() in _MODE_PARAMS or row["name"].lower() in skip:
+            continue
+        params.append(_typed(row["name"], row["scope"], {}, {}, {}))
+    return params
 
 
 def _params_for_path(path, report):
@@ -2004,22 +2384,14 @@ def prompt_for_unassigned(report, read_line=None):
         path = entered or item["suggestedPath"]
         if not path.startswith("/"):
             path = "/" + path
-        form_fields = [
-            _typed(row["name"], "form", {}, {}, {})
-            for row in report["inputs"]["form"]
-            if row["name"].lower() != item["name"].lower() and row["name"].lower() not in _MODE_PARAMS
-        ]
+        params = _params_for_assignment(report, item)
         if matched:
             endpoint = matched[0]
             endpoint["method"] = method
             endpoint["path"] = path
             endpoint["summary"] = "Runs when {}.".format(item["when"])
-            endpoint["pathParams"] = _params_for_path(path, report)
             endpoint["assigned"] = True
-            if method == "DELETE":
-                endpoint.pop("body", None)
-            elif form_fields and not endpoint.get("body"):
-                endpoint["body"] = form_fields
+            _apply_param_slots(endpoint, method, path, params)
             extra = {id(ep) for ep in matched[1:]}
             if extra:
                 report["endpoints"] = [ep for ep in report["endpoints"] if id(ep) not in extra]
@@ -2028,7 +2400,6 @@ def prompt_for_unassigned(report, read_line=None):
             "method": method,
             "path": path,
             "summary": "Runs when {}.".format(item["when"]),
-            "pathParams": _params_for_path(path, report),
             "triggeredBy": [{
                 "source": item["source"],
                 "value": item["name"],
@@ -2036,8 +2407,7 @@ def prompt_for_unassigned(report, read_line=None):
             }],
             "assigned": True,
         }
-        if method != "DELETE" and form_fields:
-            endpoint["body"] = form_fields
+        _apply_param_slots(endpoint, method, path, params)
         report["endpoints"].append(endpoint)
     report["unassigned"] = still
     return report
@@ -2097,11 +2467,10 @@ def _endpoints_from_function(event, source_name):
         resource = _resource_from_file(fname) or _kebab(fname)
 
     path = "/" + resource
-    path_params = []
-    query_params = []
-    body = []
+    raw_params = []
+    listing = bool(re.match(r"(list|search)", fname, re.I))
     for arg in arguments:
-        item = {"name": arg["name"], "source": f"arguments.{arg['name']}"}
+        item = {"name": arg["name"], "source": "arguments.{}".format(arg["name"])}
         mapped = _sql_type(arg.get("type", ""))
         if mapped:
             item["type"] = mapped
@@ -2109,26 +2478,18 @@ def _endpoints_from_function(event, source_name):
             item["type"] = arg["type"]
         if arg.get("default") is not None:
             item["default"] = arg["default"]
-        if method in ("GET", "PUT", "DELETE") and _is_id_name(arg["name"]):
+        raw_params.append(item)
+        if method in ("GET", "PUT", "PATCH", "DELETE") and _is_id_name(arg["name"]) and not listing:
             path += "/{" + arg["name"] + "}"
-            path_params.append(item)
-        elif method == "GET":
-            query_params.append(item)
-        else:
-            body.append(item)
 
     endpoint = {
         "method": method,
         "path": path,
         "summary": f"Component function {fname}().",
-        "pathParams": path_params,
         "fromFunction": fname,
         "evidence": [f"cffunction {fname} access={access}"],
     }
-    if method == "GET":
-        endpoint["queryParams"] = query_params
-    elif body:
-        endpoint["body"] = body
+    _apply_param_slots(endpoint, method, path, raw_params)
     if columns:
         endpoint["response"] = {fname: {"fields": columns}}
     return [endpoint]
@@ -2457,6 +2818,151 @@ def _docgen_api_path(source):
     return dest
 
 
+def _snippet_plan(snippet, source_name):
+    """Guess a method, path, and inputs for a highlighted block."""
+    report = analyze_source(snippet, source_name)
+    method = ""
+    path = ""
+    summary = "Highlighted block."
+    arguments = []
+    for item in report.get("unassigned") or []:
+        if item.get("kind") != "call":
+            continue
+        method = item.get("suggestedMethod") or "POST"
+        path = item.get("suggestedPath") or ""
+        summary = "Runs when {}.".format(item.get("when") or item.get("source"))
+        arguments = item.get("arguments") or []
+        break
+    if not method and report.get("endpoints"):
+        chosen = report["endpoints"][0]
+        method = chosen.get("method") or "POST"
+        path = chosen.get("path") or ""
+        summary = chosen.get("summary") or summary
+        arguments = (chosen.get("pathParams") or []) + (chosen.get("queryParams") or []) + (chosen.get("body") or [])
+    if not method:
+        for item in report.get("unassigned") or []:
+            method = item.get("suggestedMethod") or "POST"
+            path = item.get("suggestedPath") or ""
+            summary = "Runs when {}.".format(item.get("when") or item.get("source"))
+            break
+    params = []
+    if arguments and "source" in arguments[0] and arguments[0].get("name"):
+        for arg in arguments:
+            params.append({"name": arg["name"], "source": arg.get("source") or arg["name"]})
+    else:
+        for arg in _args_from_text(snippet):
+            params.append({"name": arg["name"], "source": arg["source"]})
+    if not params:
+        for row in report["inputs"]["url"] + report["inputs"]["form"]:
+            params.append({"name": row["name"], "source": "{}.{}".format(row["scope"], row["name"])})
+    if not method:
+        method = "POST" if any(param["source"].startswith("form.") for param in params) else "GET"
+    if not path:
+        resource = _resource_from_file(source_name) or "resource"
+        path = "/" + resource
+        for param in params:
+            if _is_id_name(param["name"]):
+                path += "/{" + param["name"] + "}"
+                break
+    return method, path, summary, params
+
+
+def _render_endpoint_block(endpoint, code):
+    lines = ["### `{} {}`".format(endpoint["method"], endpoint["path"]), ""]
+    lines.append(endpoint.get("summary") or "Highlighted block.")
+    lines.append("")
+    lines.append("Added from a highlighted block.")
+    lines.append("")
+    if code.strip():
+        lines.append("```cfm")
+        lines.append(code.strip())
+        lines.append("```")
+        lines.append("")
+    for label, key in (("Path", "pathParams"), ("Query", "queryParams"), ("Body", "body")):
+        if not endpoint.get(key):
+            continue
+        lines.append("**{}**".format(label))
+        lines.append("")
+        for param in endpoint[key]:
+            lines.append("- {}".format(_fmt_param(param)))
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _insert_endpoint_block(existing, block):
+    addition = "\n" + block
+    for marker in ("\n## Possible endpoints", "\n## Notes"):
+        if marker in existing:
+            return existing.replace(marker, addition + marker, 1)
+    if "## Endpoints" not in existing:
+        existing = existing.rstrip() + "\n\n## Endpoints\n"
+    return existing.rstrip() + "\n" + addition
+
+
+def add_highlighted_endpoint(source, snippet, out=None, read_line=None):
+    """Ask for the method and path, then add the highlighted block to the API doc."""
+    snippet = snippet or ""
+    if not snippet.strip():
+        print("Select a block of code first, then run this again.", flush=True)
+        return 1
+    source_path = Path(source)
+    source_name = source_path.name
+    method, path, summary, params = _snippet_plan(snippet, source_name)
+    if read_line is None:
+        if not sys.stdin.isatty():
+            read_line = None
+        else:
+            read_line = input
+    print("", flush=True)
+    print(snippet.strip(), flush=True)
+    print("", flush=True)
+    print("This should be an endpoint.", flush=True)
+    print("Suggested: {} {}".format(method, path), flush=True)
+    if read_line is not None:
+        entered = read_line("Method (GET, POST, PUT, PATCH, DELETE) [{}]: ".format(method)).strip().upper()
+        if entered:
+            method = entered
+        if method not in _HTTP_METHODS:
+            print("Need a method of GET, POST, PUT, PATCH, or DELETE.", flush=True)
+            return 1
+        entered_path = read_line("Path [{}]: ".format(path)).strip()
+        if entered_path:
+            path = entered_path if entered_path.startswith("/") else "/" + entered_path
+    endpoint = {
+        "method": method,
+        "path": path,
+        "summary": summary,
+        "assigned": True,
+        "triggeredBy": [{"source": "selection", "value": "", "when": "a highlighted block"}],
+    }
+    _apply_param_slots(endpoint, method, path, params)
+    print("", flush=True)
+    if endpoint.get("pathParams"):
+        print("Path: {}".format(", ".join(param["name"] for param in endpoint["pathParams"])), flush=True)
+    if endpoint.get("queryParams"):
+        print("Query: {}".format(", ".join(param["name"] for param in endpoint["queryParams"])), flush=True)
+    if endpoint.get("body"):
+        print("Body: {}".format(", ".join(param["name"] for param in endpoint["body"])), flush=True)
+    if not endpoint.get("pathParams") and not endpoint.get("queryParams") and not endpoint.get("body"):
+        print("No form or URL inputs in that block.", flush=True)
+    if read_line is not None:
+        answer = read_line("Write this endpoint? [Y/n] ").strip().lower()
+        if answer in {"n", "no"}:
+            print("Left the API doc unchanged.", flush=True)
+            return 0
+    dest = markdown_path(source, out)
+    block = _render_endpoint_block(endpoint, snippet)
+    if dest.exists():
+        text = _insert_endpoint_block(dest.read_text(encoding="utf-8"), block)
+    else:
+        text = "# {}\n\n## Endpoints\n\n{}".format(source_name, block)
+    if not text.endswith("\n"):
+        text += "\n"
+    dest.write_text(text, encoding="utf-8")
+    print("Wrote {}".format(dest), flush=True)
+    return 0
+
+
 def markdown_path(source, out=None):
     source_path = Path(source)
     if not out:
@@ -2473,23 +2979,39 @@ def main(argv):
     args = list(argv)
     as_json = False
     to_stdout = False
+    as_endpoint = False
     out = None
+    snippet = None
     if "--json" in args:
         as_json = True
         args.remove("--json")
     if "--stdout" in args:
         to_stdout = True
         args.remove("--stdout")
+    if "--as-endpoint" in args:
+        as_endpoint = True
+        index = args.index("--as-endpoint")
+        if index + 1 < len(args) and not args[index + 1].startswith("--"):
+            snippet = args[index + 1]
+            del args[index:index + 2]
+        else:
+            del args[index]
+            snippet = os.environ.get("CF_ENDPOINT_CODE", "")
     if "--out" in args:
         index = args.index("--out")
         if index + 1 >= len(args):
-            print("Usage: python cf_api.py <file.cfm> [--out file.md] [--stdout] [--json]", flush=True)
+            print("Usage: python cf_api.py <file.cfm> [--out file.md] [--stdout] [--json] [--as-endpoint]", flush=True)
             return 1
         out = args[index + 1]
         del args[index:index + 2]
     if not args:
-        print("Usage: python cf_api.py <file.cfm> [--out file.md] [--stdout] [--json]", flush=True)
+        print("Usage: python cf_api.py <file.cfm> [--out file.md] [--stdout] [--json] [--as-endpoint]", flush=True)
         return 1
+    if as_endpoint:
+        if not Path(args[0]).is_file():
+            print("File not found: {}".format(args[0]), file=sys.stderr, flush=True)
+            return 1
+        return add_highlighted_endpoint(args[0], snippet or "", out)
     try:
         report = analyze_file(args[0])
     except FileNotFoundError as exc:

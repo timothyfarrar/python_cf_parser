@@ -40,6 +40,8 @@ Branches chosen by a form or URL variable are endpoints too. `url.action eq "sav
 
 A branch that tests a form or URL field is shown while the tool runs, with that ColdFusion, and the question **Should this be an API endpoint?** That includes cancel and delete, such as `<cfif form.cnclBtn>`, `<cfif form.cancel>`, and `<cfif url.action eq "delete">`, even when a method is already guessed. Answer `y` and it asks for the HTTP method and path. Pressing Enter keeps the suggestion. Pressing Enter on the question leaves that branch out. If the terminal cannot ask, those branches are written under **Possible endpoints** with the code. A check that only tests the record id, such as `url.id`, stays a path parameter. A form field is still asked about when its name ends in `ID`.
 
+A method call that passes several form or URL values, and whose name is not already get, list, save, or delete, is shown the same way. A list stays a GET whose filters are query parameters. A POST or PUT carries the other fields in the body. A GET or PUT for one row keeps the id in the path.
+
 A lookup that does not use the page id, such as a status dropdown, stays on the page GET and is marked so it can become its own GET later.
 
 Relative `cfinclude` files are read in, so a query that lives in an include still counts. A `<cflocation>` is reported as a redirect. A `<cfhttp>` stays a server-side call. `session` is reported as data the API should load from a credential.
@@ -48,7 +50,7 @@ On a `.cfc`, public functions become their own endpoints. On a `.cfm`, only `acc
 
 ## VS Code task
 
-Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The task writes `<filename>.api.md` into the same `docs` folder the other generator uses.
+The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. **Infer API endpoints** writes `<filename>.api.md` into the same `docs` folder the other generator uses.
 
 ```json
 {
@@ -104,3 +106,32 @@ Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then
 ```
 
 `${file}` is the file open in the editor. The working directory is `python_cf_parser` so `cf_api.py` can import the parser next to it. The terminal prints the path of the markdown file. Open that file to read the endpoints.
+
+Highlight a block and run **This should be an endpoint**. The terminal asks for the HTTP method and path, then adds that endpoint to the same `.api.md` file. The task passes the selection straight through, so quotes and line breaks in the ColdFusion stay intact.
+
+```json
+{
+  "label": "This should be an endpoint",
+  "type": "process",
+  "command": "python3",
+  "args": [
+    "cf_api.py",
+    "${file}",
+    "--as-endpoint",
+    "${selectedText}"
+  ],
+  "options": {
+    "cwd": "${workspaceFolder}/python_cf_parser"
+  },
+  "windows": {
+    "command": "python"
+  },
+  "presentation": {
+    "reveal": "always",
+    "focus": true,
+    "panel": "dedicated",
+    "clear": true
+  },
+  "problemMatcher": []
+}
+```
