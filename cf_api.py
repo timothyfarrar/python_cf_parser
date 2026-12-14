@@ -187,6 +187,39 @@ def _is_submit_guard(raw):
     return bool(_SUBMIT_GUARD.search(text))
 
 
+_BUTTON_WORDS = {"btn", "button"}
+_ABBREV = {
+    "cncl": "cancel",
+    "canc": "cancel",
+    "del": "delete",
+    "upd": "update",
+    "ins": "insert",
+    "sv": "save",
+    "appr": "approve",
+    "rej": "reject",
+}
+
+
+def _name_words(name):
+    return [part.lower() for part in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name or "")]
+
+
+def _is_button_name(name):
+    words = _name_words(name)
+    if any(word in _BUTTON_WORDS for word in words):
+        return True
+    flat = re.sub(r"[^a-z]", "", (name or "").lower())
+    return flat.endswith("btn") or flat.startswith("btn") or flat.endswith("button") or flat.startswith("button")
+
+
+def _button_slug(name):
+    words = [word for word in _name_words(name) if word not in _BUTTON_WORDS | {"cmd", "do", "action"}]
+    if not words:
+        flat = re.sub(r"(btn|button)", "", (name or "").lower())
+        words = [flat] if flat else ["action"]
+    return "-".join(_ABBREV.get(word, word) for word in words if word)
+
+
 def _command_verb(name):
     words = [part.lower() for part in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", name or "")]
     if words and words[0] in {"btn", "button", "cmd", "do", "action"}:
@@ -240,7 +273,9 @@ def _actions_in_condition(raw, aliases):
                 value = name
             elif name.lower() not in _DISPATCHERS and not name_command and not value_command:
                 return
-        elif not _command_verb(name) or name.lower() in {"submit", "button", "fieldnames", "search"}:
+        elif name.lower() in {"submit", "button", "fieldnames", "search"}:
+            return
+        elif not _command_verb(name) and not _is_button_name(name):
             return
         key = (scope, name.lower(), value.lower(), kind)
         if key in seen:
@@ -293,12 +328,104 @@ def _actions_in_condition(raw, aliases):
     return found
 
 
+def _field_mentions(raw, aliases):
+    """Every url or form field a condition tests, including names that are not save or delete."""
+    text = raw or ""
+    found = []
+    seen = set()
+    equals_fields = set()
+
+    def add(scope, name, value, kind):
+        value = (value or "").strip()
+        if not name or not value or "#" in value:
+            return
+        if kind == "equals":
+            equals_fields.add((scope, name.lower()))
+        elif (scope, name.lower()) in equals_fields:
+            return
+        key = (scope, name.lower(), value.lower(), kind)
+        if key in seen:
+            return
+        seen.add(key)
+        found.append({"scope": scope, "name": name, "value": value, "kind": kind})
+
+    def picked(match, start):
+        for group in match.group(start, start + 1, start + 2):
+            if group is not None:
+                return group
+        return ""
+
+    value_pat = r"(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z_][\w]*))"
+    scoped = re.compile(
+        rf"\b(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)\]?\s*{_CMP_OP}\s*{value_pat}",
+        re.I | re.S,
+    )
+    for match in scoped.finditer(text):
+        add(match.group(1).lower(), match.group(2), picked(match, 3), "equals")
+    flipped = re.compile(
+        rf"{value_pat}\s*{_CMP_OP}\s*\b(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)",
+        re.I | re.S,
+    )
+    for match in flipped.finditer(text):
+        add(match.group(4).lower(), match.group(5), picked(match, 1), "equals")
+    alias_pat = re.compile(
+        rf"(?<![\w.])([A-Za-z_][\w]*)\s*{_CMP_OP}\s*{value_pat}",
+        re.I | re.S,
+    )
+    for match in alias_pat.finditer(text):
+        local = match.group(1).lower()
+        if local not in aliases or local in {"url", "form"}:
+            continue
+        scope, name = aliases[local]
+        add(scope, name, picked(match, 2), "equals")
+    presence = re.compile(
+        r"(?:isDefined|structKeyExists)\s*\(\s*"
+        r"(?:['\"](form|url)\.([A-Za-z_][\w]*)['\"]|(form|url)\s*,\s*['\"]([A-Za-z_][\w]*)['\"])",
+        re.I,
+    )
+    for match in presence.finditer(text):
+        scope = (match.group(1) or match.group(3)).lower()
+        name = match.group(2) or match.group(4)
+        add(scope, name, name, "presence")
+    for match in re.finditer(
+        r"\blen\s*\(\s*(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)",
+        text,
+        re.I,
+    ):
+        add(match.group(1).lower(), match.group(2), match.group(2), "presence")
+    for match in re.finditer(
+        r"\b(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)",
+        text,
+        re.I,
+    ):
+        add(match.group(1).lower(), match.group(2), match.group(2), "presence")
+    return found
+
+
+def _clip_code(text, limit=30):
+    lines = (text or "").strip().splitlines()
+    if len(lines) <= limit:
+        return "\n".join(lines)
+    return "\n".join(lines[:limit]) + "\n..."
+
+
 def _switch_subject(expr, aliases):
     match = re.search(r"\b(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)", expr or "", re.I)
     if match:
         scope, name = match.group(1).lower(), match.group(2)
         if name.lower() in _DISPATCHERS or _command_verb(name):
             return scope, name
+    match = re.search(r"(?<![\w.])([A-Za-z_][\w]*)", expr or "")
+    if match and match.group(1).lower() in aliases:
+        return aliases[match.group(1).lower()]
+    return None
+
+
+def _scoped_subject(expr, aliases):
+    """Any url or form field a cfswitch is based on."""
+    match = re.search(r"\b(url|form)\s*(?:\.|\[\s*['\"])\s*([A-Za-z_][\w]*)", expr or "", re.I)
+    if match:
+        return match.group(1).lower(), match.group(2)
     match = re.search(r"(?<![\w.])([A-Za-z_][\w]*)", expr or "")
     if match and match.group(1).lower() in aliases:
         return aliases[match.group(1).lower()]
@@ -765,6 +892,7 @@ def analyze_source(content, source_name="page.cfm"):
     notes = []
     stack = []
     action_only = []
+    review = []
     procs = []
     invokes = []
     aliases = _collect_aliases(page_text)
@@ -786,15 +914,21 @@ def analyze_source(content, source_name="page.cfm"):
                     frame["has_write"] = True
                 return
 
-    def _flush_branch(frame):
+    def _flush_branch(frame, end_pos=None):
         if frame.get("branch_actions") and frame.get("has_work") and not frame.get("has_write"):
             action_only.append(list(frame["branch_actions"]))
+        if frame.get("checks") and frame.get("start") is not None and end_pos is not None:
+            code = _clip_code(content[frame["start"]:end_pos])
+            if code:
+                review.append({"checks": list(frame["checks"]), "code": code})
         frame["branch_actions"] = []
         frame["actions"] = []
+        frame["checks"] = []
+        frame["start"] = None
         frame["has_work"] = False
         frame["has_write"] = False
 
-    def _make_frame(raw):
+    def _make_frame(raw, start):
         actions = _actions_in_condition(raw, aliases)
         if actions:
             guard = "action"
@@ -806,14 +940,16 @@ def analyze_source(content, source_name="page.cfm"):
             "guard": guard,
             "actions": list(actions),
             "branch_actions": list(actions),
+            "checks": _field_mentions(raw, aliases),
+            "start": start,
             "has_work": False,
             "has_write": False,
             "case": False,
         }
 
-    def _close_case():
+    def _close_case(end_pos=None):
         if stack and stack[-1].get("case"):
-            _flush_branch(stack.pop())
+            _flush_branch(stack.pop(), end_pos)
 
     def _record(op):
         op["actions"] = [dict(item) for item in _active_actions()]
@@ -848,6 +984,22 @@ def analyze_source(content, source_name="page.cfm"):
                     has_write = True
             if block["inner"].strip() and not has_write:
                 action_only.append(block["actions"])
+        for match in re.finditer(r"\bif\s*\(", body or "", re.I):
+            cond, after = _read_wrapped(body, match.end() - 1, "(", ")")
+            if not cond:
+                continue
+            after = _skip_ws(body, after)
+            if after >= len(body) or body[after] != "{":
+                continue
+            block, end = _read_braces(body, after)
+            if _actions_in_condition(cond, aliases):
+                continue
+            checks = _field_mentions(cond, aliases)
+            if not checks:
+                continue
+            code = _clip_code(body[match.start():end])
+            if code:
+                review.append({"checks": checks, "code": code})
         if body.strip():
             _touch(False)
 
@@ -860,21 +1012,21 @@ def analyze_source(content, source_name="page.cfm"):
             continue
 
         if name == "cfif" and not event["close"]:
-            stack.append(_make_frame(event["raw"]))
+            stack.append(_make_frame(event["raw"], event["pos"]))
             continue
         if name == "cfelseif" and not event["close"]:
             if stack:
-                _flush_branch(stack[-1])
-                stack[-1] = _make_frame(event["raw"])
+                _flush_branch(stack[-1], event["pos"])
+                stack[-1] = _make_frame(event["raw"], event["pos"])
             continue
         if name == "cfelse" and not event["close"]:
             if stack:
-                _flush_branch(stack[-1])
+                _flush_branch(stack[-1], event["pos"])
                 stack[-1]["guard"] = "display"
             continue
         if name == "cfif" and event["close"]:
             if stack:
-                _flush_branch(stack.pop())
+                _flush_branch(stack.pop(), event["end"])
             continue
         if name == "cfswitch" and not event["close"]:
             stack.append({
@@ -882,55 +1034,74 @@ def analyze_source(content, source_name="page.cfm"):
                 "actions": [],
                 "branch_actions": [],
                 "subject": _switch_subject(attrs.get("expression", ""), aliases),
+                "review_subject": _scoped_subject(attrs.get("expression", ""), aliases),
                 "has_work": False,
                 "has_write": False,
                 "case": False,
             })
             continue
         if name == "cfcase" and not event["close"]:
-            _close_case()
+            _close_case(event["pos"])
             subject = None
+            review_subject = None
             for frame in reversed(stack):
                 if frame.get("guard") == "switch":
                     subject = frame.get("subject")
+                    review_subject = frame.get("review_subject")
                     break
             actions = []
+            checks = []
+            delim = attrs.get("delimiters") or ","
+            values = [
+                value.strip().strip("'\"")
+                for value in attrs.get("value", "").split(delim)
+                if value.strip().strip("'\"") and "#" not in value
+            ]
             if subject:
-                delim = attrs.get("delimiters") or ","
-                for value in attrs.get("value", "").split(delim):
-                    value = value.strip().strip("'\"")
-                    if value and "#" not in value:
-                        actions.append({
-                            "scope": subject[0],
-                            "name": subject[1],
-                            "value": value,
-                            "kind": "equals",
-                        })
+                for value in values:
+                    actions.append({
+                        "scope": subject[0],
+                        "name": subject[1],
+                        "value": value,
+                        "kind": "equals",
+                    })
+            if review_subject:
+                for value in values:
+                    checks.append({
+                        "scope": review_subject[0],
+                        "name": review_subject[1],
+                        "value": value,
+                        "kind": "equals",
+                    })
             stack.append({
                 "guard": "action" if actions else "open",
                 "actions": actions,
                 "branch_actions": list(actions),
+                "checks": checks,
+                "start": event["pos"],
                 "has_work": False,
                 "has_write": False,
                 "case": True,
             })
             continue
         if name == "cfdefaultcase" and not event["close"]:
-            _close_case()
+            _close_case(event["pos"])
             stack.append({
                 "guard": "display",
                 "actions": [],
                 "branch_actions": [],
+                "checks": [],
+                "start": None,
                 "has_work": False,
                 "has_write": False,
                 "case": True,
             })
             continue
         if name in ("cfcase", "cfdefaultcase") and event["close"]:
-            _close_case()
+            _close_case(event["end"])
             continue
         if name == "cfswitch" and event["close"]:
-            _close_case()
+            _close_case(event["pos"])
             if stack and stack[-1].get("guard") == "switch":
                 stack.pop()
             continue
@@ -1079,7 +1250,7 @@ def analyze_source(content, source_name="page.cfm"):
     while stack:
         frame = stack.pop()
         if frame.get("guard") != "switch":
-            _flush_branch(frame)
+            _flush_branch(frame, len(content))
 
     if re.search(r"\bsession\s*\.\s*[A-Za-z_]", content, re.I):
         notes.append(
@@ -1128,6 +1299,7 @@ def analyze_source(content, source_name="page.cfm"):
     endpoints.extend(_action_endpoints(
         action_only, page_inputs, defaults, types, page_resource, has_id, endpoints,
     ))
+    unassigned = _review_candidates(review, endpoints, page_inputs, page_resource)
     for event in events:
         if event["name"] == "cffunction" and not event["close"]:
             endpoints.extend(_endpoints_from_function(event, source_name))
@@ -1144,6 +1316,7 @@ def analyze_source(content, source_name="page.cfm"):
         },
         "dataAccess": [_public_op(op) for op in data_ops],
         "endpoints": [ep for ep in endpoints if ep.get("method")],
+        "unassigned": unassigned,
         "notes": notes,
     }
 
@@ -1548,6 +1721,148 @@ def _action_endpoints(groups, page_inputs, defaults, types, resource, has_id, ex
     return endpoints
 
 
+def _check_label(checks):
+    parts = []
+    for check in checks:
+        source = "{}.{}".format(check["scope"], check["name"])
+        if check.get("kind") == "equals" and check["value"].lower() != check["name"].lower():
+            parts.append("{} is {}".format(source, check["value"]))
+        else:
+            parts.append(source)
+    return ", ".join(parts)
+
+
+def _suggest_path(checks, resource, id_name):
+    check = checks[0]
+    path = "/" + (resource or "resource")
+    if id_name and not _is_row_id(check["name"], resource):
+        path += "/{" + id_name + "}"
+    if check.get("kind") == "equals" and check["value"].lower() != check["name"].lower():
+        slug = _kebab(check["value"]) or "action"
+    elif _is_button_name(check["name"]):
+        slug = _button_slug(check["name"]) or "action"
+    else:
+        slug = _kebab(check["name"]) or "action"
+    return path + "/" + slug
+
+
+def _review_candidates(review, endpoints, page_inputs, resource):
+    """Form and URL checks that did not already become an endpoint."""
+    id_name = ""
+    for row in page_inputs:
+        if row["scope"] == "url" and _is_row_id(row["name"], resource):
+            id_name = row["name"]
+            break
+    covered = set()
+    for endpoint in endpoints:
+        for trigger in endpoint.get("triggeredBy") or []:
+            covered.add((trigger.get("source", "").lower(), str(trigger.get("value", "")).lower()))
+    found = []
+    seen = set()
+    for item in review:
+        interesting = []
+        for check in item.get("checks") or []:
+            name = check["name"].lower()
+            if name in {"submit", "fieldnames", "button"}:
+                continue
+            if _is_id_name(name):
+                continue
+            source = "{}.{}".format(check["scope"], check["name"]).lower()
+            value = check["value"].lower()
+            if (source, value) in covered or (source, name) in covered:
+                continue
+            interesting.append(check)
+        if not interesting:
+            continue
+        label = _check_label(interesting)
+        key = (label.lower(), item.get("code", "").strip().lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        first = interesting[0]
+        found.append({
+            "source": label,
+            "name": first["name"],
+            "scope": first["scope"],
+            "checks": interesting,
+            "code": item.get("code", ""),
+            "suggestedPath": _suggest_path(interesting, resource, id_name),
+            "when": _check_label(interesting),
+        })
+    return found
+
+
+_HTTP_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
+
+
+def _params_for_path(path, report):
+    catalog = {}
+    for row in report["inputs"]["url"] + report["inputs"]["form"]:
+        catalog.setdefault(row["name"].lower(), row)
+    params = []
+    for name in re.findall(r"\{([A-Za-z_][\w]*)\}", path or ""):
+        row = catalog.get(name.lower())
+        item = {"name": name, "source": "{}.{}".format(row["scope"], row["name"]) if row else name}
+        if row and row.get("type"):
+            item["type"] = row["type"]
+        if row and "default" in row:
+            item["default"] = row["default"]
+        params.append(item)
+    return params
+
+
+def prompt_for_unassigned(report, read_line=None):
+    """Show each form or URL check and ask whether it should be an endpoint."""
+    pending = list(report.get("unassigned") or [])
+    if not pending:
+        return report
+    if read_line is None:
+        if not sys.stdin.isatty():
+            return report
+        read_line = input
+    print("", flush=True)
+    print("Form and URL checks to review: {}".format(len(pending)), flush=True)
+    still = []
+    for item in pending:
+        print("", flush=True)
+        print(item.get("code") or item["source"], flush=True)
+        print("", flush=True)
+        answer = read_line("Should this be an API endpoint? [y/N] ").strip().lower()
+        if answer not in {"y", "yes"}:
+            continue
+        method = read_line("Method (GET, POST, PUT, PATCH, DELETE): ").strip().upper()
+        if method not in _HTTP_METHODS:
+            print("Leaving {} for later.".format(item["source"]), flush=True)
+            still.append(item)
+            continue
+        entered = read_line("Path [{}]: ".format(item["suggestedPath"])).strip()
+        path = entered or item["suggestedPath"]
+        if not path.startswith("/"):
+            path = "/" + path
+        form_fields = [
+            _typed(row["name"], "form", {}, {}, {})
+            for row in report["inputs"]["form"]
+            if row["name"].lower() != item["name"].lower() and row["name"].lower() not in _MODE_PARAMS
+        ]
+        endpoint = {
+            "method": method,
+            "path": path,
+            "summary": "Runs when {}.".format(item["when"]),
+            "pathParams": _params_for_path(path, report),
+            "triggeredBy": [{
+                "source": item["source"],
+                "value": item["name"],
+                "when": item["when"],
+            }],
+            "assigned": True,
+        }
+        if method != "DELETE" and form_fields:
+            endpoint["body"] = form_fields
+        report["endpoints"].append(endpoint)
+    report["unassigned"] = still
+    return report
+
+
 def _endpoints_from_function(event, source_name):
     attrs = event["attrs"]
     fname = attrs.get("name", "action")
@@ -1793,6 +2108,21 @@ def render_markdown(report):
                     mark = " Lookup. This can be its own GET later." if spec.get("lookup") else ""
                     lines.append("- `{}`: {}{}".format(key, fields, mark))
                 lines.append("")
+    if report.get("unassigned"):
+        lines.append("## Possible endpoints")
+        lines.append("")
+        lines.append("These branches test a form or URL field. Run this again in a terminal and answer whether each one should be an endpoint.")
+        lines.append("")
+        for item in report["unassigned"]:
+            lines.append("### `{}`".format(item["source"]))
+            lines.append("")
+            lines.append("Suggested path: `{}`".format(item["suggestedPath"]))
+            lines.append("")
+            if item.get("code"):
+                lines.append("```cfm")
+                lines.append(item["code"])
+                lines.append("```")
+                lines.append("")
     if report["notes"]:
         lines.append("## Notes")
         lines.append("")
@@ -1940,6 +2270,7 @@ def main(argv):
     except FileNotFoundError as exc:
         print(str(exc), file=sys.stderr, flush=True)
         return 1
+    prompt_for_unassigned(report)
     if as_json:
         print(json.dumps(report, indent=2))
         return 0

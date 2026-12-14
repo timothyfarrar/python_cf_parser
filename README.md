@@ -38,6 +38,8 @@ Writes follow the SQL verb: `INSERT` is `POST`, `UPDATE` is `PUT`, `DELETE` is `
 
 Branches chosen by a form or URL variable are endpoints too. `url.action eq "save"`, `form.mode eq "delete"`, a `cfswitch` on those variables, and a submit button such as `form.btnDelete` each become a call. The report names the variable under **When**. `view`, `list`, and `edit` stay on the GET. A folder include such as `actions/#url.action#.cfm` is read file by file, and each file is that action.
 
+Any other check on a form or URL field is shown while the tool runs, with the ColdFusion for that branch, and the question **Should this be an API endpoint?** `<cfif form.cnclBtn>` is one of these. Answer `y` and it asks for the HTTP method and path. Pressing Enter on the path keeps the suggestion, such as `/items/{id}/cancel`. Pressing Enter on the question leaves that branch out. If the terminal cannot ask, those branches are written under **Possible endpoints** with the code. A check that only tests the record id, such as `url.id`, stays a path parameter.
+
 A lookup that does not use the page id, such as a status dropdown, stays on the page GET and is marked so it can become its own GET later.
 
 Relative `cfinclude` files are read in, so a query that lives in an include still counts. A `<cflocation>` is reported as a redirect. A `<cfhttp>` stays a server-side call. `session` is reported as data the API should load from a credential.
@@ -69,6 +71,7 @@ Save this as `.vscode/tasks.json` in the workspace root (`pythonCFParser`). Then
       "group": "build",
       "presentation": {
         "reveal": "always",
+        "focus": true,
         "panel": "dedicated",
         "clear": true
       },
