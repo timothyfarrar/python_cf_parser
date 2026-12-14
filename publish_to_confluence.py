@@ -1,0 +1,702 @@
+import sys
+import os
+import re
+import html
+import subprocess
+import requests
+import markdown
+import argparse
+from pathlib import Path
+import truststore
+import difflib
+truststore.inject_into_ssl()
+
+# ================= CONFIGURATION =================
+CONFLUENCE_BASE_URL = "https://orhpkb.atlassian.net/wiki"
+SPACE_KEY = "Dev"
+EMAIL = "timothy.farrar@orhp.com"
+API_TOKEN = os.environ.get("CONFLUENCE_API_TOKEN", "your-api-token")
+ROOT_PARENT_ID = "3579248641"  # ID of the top-level Confluence page to nest under
+SOURCE_DIR = r"C:\path\to\your\generated_docs"
+DRY_RUN = True  # Set to False when ready to actually create pages in Confluence
+DRY_RUN_OUTPUT_DIR = r"C:\path\to\your\dry_run_preview"
+# =================================================
+# =================================================
+
+AUTH = (EMAIL, API_TOKEN)
+HEADERS = {"Accept": "application/json", "Content-Type": "application/json"}
+
+# Maps relative path (e.g. "components/faxProxy.cfc.md") -> Confluence Page Title
+page_title_map = {}
+# Maps lowercase component/file name -> Confluence Page Title
+symbol_to_page = {}
+# Maps (Confluence Page Title, lowercase_func_name) -> exact anchor name
+page_anchors = {}
+
+# Add alongside your existing global maps:
+all_anchors = {}  # Maps lowercase_func_name -> list of (Confluence Page Title, exact_anchor_name)
+
+
+def show_xhtml_diff(title: str, old_xhtml: str, new_xhtml: str):
+    """Prints a readable unified diff between existing Confluence storage XHTML and new XHTML."""
+    old_lines = old_xhtml.replace(">", ">\n").splitlines()
+    new_lines = new_xhtml.replace(">", ">\n").splitlines()
+    diff = list(
+        difflib.unified_diff(
+            old_lines,
+            new_lines,
+            fromfile=f"Confluence: {title} (current)",
+            tofile=f"Local: {title} (new)",
+            lineterm="",
+            n=2,
+        )
+    )
+    if not diff:
+        print("  [No differences detected — content is identical]")
+        return
+
+    print("\n" + "-" * 60)
+    for line in diff:
+        print(line)
+    print("-" * 60 + "\n")
+
+def build_index(root_dir: Path):
+    """Pass 1: Index all files, folders, and function anchors before generating links."""
+    for current_root, dirs, files in os.walk(root_dir):
+        dirs.sort()
+        files.sort()
+        rel_dir = Path(current_root).relative_to(root_dir)
+
+        # Register folder placeholder pages
+        if str(rel_dir) != ".":
+            folder_title = rel_dir.as_posix()
+            page_title_map[folder_title] = folder_title
+
+        for fname in files:
+            if not fname.endswith(".md"):
+                continue
+            full_path = Path(current_root) / fname
+            rel_path = full_path.relative_to(root_dir).as_posix()
+
+            # Use relative path without .md as unique Confluence title
+            clean_title = rel_path[:-3]
+            page_title_map[rel_path] = clean_title
+
+            # Map base filename (e.g., "faxproxy.cfc" and "faxproxy") to this page
+            base_name = Path(clean_title).name.lower()
+            symbol_to_page[base_name] = clean_title
+            symbol_to_page[Path(base_name).stem] = clean_title
+
+            # Extract function/heading names to register anchors
+            content = full_path.read_text(encoding="utf-8")
+            for match in re.finditer(r"^#{2,3}\s+(?:Function:\s*)?`?([a-zA-Z0-9_]+)`?", content, re.M):
+                fn_name = match.group(1)
+                page_anchors[(clean_title, fn_name.lower())] = fn_name
+                all_anchors.setdefault(fn_name.lower(), []).append((clean_title, fn_name))
+
+
+def make_confluence_link(target_page: str, anchor: str = None, display_text: str = "") -> str:
+    """Builds a Confluence Storage Format link to a page and optional anchor."""
+    anchor_attr = f' ac:anchor="{html.escape(anchor)}"' if anchor else ""
+    return (
+        f'<ac:link{anchor_attr}>'
+        f'<ri:page ri:content-title="{html.escape(target_page)}" />'
+        f'<ac:plain-text-link-body><![CDATA[{display_text}]]></ac:plain-text-link-body>'
+        f'</ac:link>'
+    )
+
+
+def resolve_component_page(raw_ref: str) -> str | None:
+    """Resolves dot-paths ('com.app.UserService'), slash-paths ('/includes/util.cfm'), or bare names."""
+    cleaned = raw_ref.strip().strip("/\\")
+    # Check full filename first (e.g., "header.cfm" or "app.js")
+    fname = Path(cleaned).name.lower()
+    if fname in symbol_to_page:
+        return symbol_to_page[fname]
+    # Check dot-delimited CFC path (e.g., "model.services.faxProxy" -> "faxproxy")
+    short_name = cleaned.split(".")[-1].lower()
+    return symbol_to_page.get(short_name)
+
+def extract_file_dependencies(md_text: str, current_page_title: str) -> list[str]:
+    """Scans code blocks in a Markdown file and returns sorted unique target page titles."""
+    deps = set()
+    code_blocks = re.findall(r"```(?:[a-zA-Z0-9_-]*)\n(.*?)```", md_text, flags=re.S)
+
+    patterns = [
+        # objFactory.new("..."), createObject("component", "...")
+        r'\b(?:[a-zA-Z0-9_]+\.)*objFactory\.new\s*\(\s*["\']([^"\']+)["\']',
+        r'\bcreateObject\s*\(\s*["\']component["\']\s*,\s*["\']([^"\']+)["\']',
+        # new ComponentName(
+        r'\bnew\s+([a-zA-Z0-9_.]+)\s*\(',
+        # <cfobject component="...">, <cfinvoke component="...">
+        r'<cf(?:object|invoke)\b[^>]*?\bcomponent\s*=\s*["\']([^"\']+)["\']',
+        # Custom tags <cf_myTag>
+        r'</?cf_([a-zA-Z0-9_]+)\b',
+        # File loads: template="...", src="...", href="...", JS import/require
+        r'\b(?:template|src|href)\s*=\s*["\']([^"\']+)["\']',
+        r'\b(?:from|require\s*\(|import\s*\()\s*["\']([^"\']+)["\']',
+    ]
+
+    for block in code_blocks:
+        for pat in patterns:
+            for match in re.finditer(pat, block, flags=re.IGNORECASE):
+                target = resolve_component_page(match.group(1))
+                if target and target != current_page_title:
+                    deps.add(target)
+
+    return sorted(deps)
+
+
+def build_code_dependency_tree(code_root: Path, target_path: Path) -> tuple[str, str]:
+    """Builds a recursive ASCII preview and Confluence XHTML task list starting from target_path."""
+    build_code_index(code_root)
+
+    try:
+        root_title = target_path.relative_to(code_root).as_posix()
+    except ValueError:
+        root_title = target_path.name
+
+    page_title_map[root_title] = root_title
+
+    dep_graph: dict[str, list[str]] = {}
+    for rel_path in list(page_title_map.keys()):
+        full_p = code_root / rel_path
+        if full_p.is_file():
+            dep_graph[rel_path] = extract_raw_code_dependencies(
+                full_p.read_text(encoding="utf-8", errors="ignore"), rel_path
+            )
+    if root_title not in dep_graph:
+        dep_graph[root_title] = extract_raw_code_dependencies(
+            target_path.read_text(encoding="utf-8", errors="ignore"), root_title
+        )
+
+    task_counter = 1
+    ascii_lines = []
+    xhtml_lines = [
+        "<h2>Component Dependency Review Checklist</h2>",
+        "<p>Recursive dependency tree generated from code references. Check off items as reviewed.</p>",
+        "<ac:task-list>",
+    ]
+
+    def render_node(page_title: str, depth: int, path_stack: set[str]):
+        nonlocal task_counter
+        xhtml_indent = "&nbsp;" * (depth * 6)
+        xhtml_branch = "&#8627; " if depth > 0 else ""
+        ascii_prefix = ("    " * depth) + ("└── " if depth > 0 else "")
+        link = make_confluence_link(page_title, display_text=page_title)
+
+        if page_title in path_stack:
+            ascii_lines.append(f"{ascii_prefix}[ ] {page_title} (circular reference)")
+            xhtml_lines.append(
+                f"<ac:task><ac:task-id>{task_counter}</ac:task-id>"
+                f"<ac:task-status>incomplete</ac:task-status>"
+                f"<ac:task-body>{xhtml_indent}{xhtml_branch}{link} <em>(circular reference)</em></ac:task-body></ac:task>"
+            )
+            task_counter += 1
+            return
+
+        ascii_lines.append(f"{ascii_prefix}[ ] {page_title}")
+        xhtml_lines.append(
+            f"<ac:task><ac:task-id>{task_counter}</ac:task-id>"
+            f"<ac:task-status>incomplete</ac:task-status>"
+            f"<ac:task-body>{xhtml_indent}{xhtml_branch}{link}</ac:task-body></ac:task>"
+        )
+        task_counter += 1
+
+        next_stack = path_stack | {page_title}
+        for child in dep_graph.get(page_title, []):
+            render_node(child, depth + 1, next_stack)
+
+    render_node(root_title, 0, set())
+    xhtml_lines.append("</ac:task-list>")
+    return "\n".join(ascii_lines), "\n".join(xhtml_lines)
+
+def linkify_code_block(code_text: str, current_page_title: str) -> str:
+    """Escapes code and injects <ac:link> tags for CFML, CFScript, Custom Tags, and JS."""
+    escaped = html.escape(code_text)
+
+    # 1. Factory & CFScript Instantiations:
+    #    - request.objFactory.new("...") / application.objFactory.new("...") / objFactory.new("...")
+    #    - new path.to.Component(
+    #    - createObject("component", "path.to.Component")
+    def repl_factory(m):
+        prefix, quote, comp_path = m.group(1), m.group(2), m.group(3)
+        target = resolve_component_page(comp_path)
+        if target:
+            return f"{prefix}{quote}{make_confluence_link(target, display_text=comp_path)}{quote}"
+        return m.group(0)
+
+    escaped = re.sub(
+        r'(\b(?:[a-zA-Z0-9_]+\.)*objFactory\.new\s*\(\s*)(&quot;|&#x27;)([^&]+?)(\2)',
+        repl_factory,
+        escaped,
+        flags=re.IGNORECASE,
+    )
+
+    escaped = re.sub(
+        r'(\bcreateObject\s*\(\s*(?:&quot;|&#x27;)component(?:&quot;|&#x27;)\s*,\s*)(&quot;|&#x27;)([^&]+?)(\2)',
+        repl_factory,
+        escaped,
+        flags=re.IGNORECASE,
+    )
+
+    def repl_new_keyword(m):
+        comp_path = m.group(1)
+        target = resolve_component_page(comp_path)
+        if target:
+            return f"new {make_confluence_link(target, display_text=comp_path)}("
+        return m.group(0)
+
+    escaped = re.sub(r'\bnew\s+([a-zA-Z0-9_.]+)\s*\(', repl_new_keyword, escaped)
+
+    # 2. CFML Tag Instantiations & Calls (<cfobject component="...">, <cfinvoke component="..." method="...">)
+    def repl_cf_tag_comp(m):
+        prefix, quote, comp_path = m.group(1), m.group(2), m.group(3)
+        target = resolve_component_page(comp_path)
+        if target:
+            return f"{prefix}{quote}{make_confluence_link(target, display_text=comp_path)}{quote}"
+        return m.group(0)
+
+    escaped = re.sub(
+        r'(&lt;cf(?:object|invoke)\b[^&]*?\bcomponent\s*=\s*)(&quot;|&#x27;)([^&]+?)(\2)',
+        repl_cf_tag_comp,
+        escaped,
+        flags=re.IGNORECASE,
+    )
+
+    # 3. ColdFusion Custom Tags (<cf_myCustomTag ...> or <cfmodule template="...">)
+    def repl_custom_tag(m):
+        bracket, tag_name = m.group(1), m.group(2)
+        target = resolve_component_page(tag_name)
+        if target:
+            return f"{bracket}{make_confluence_link(target, display_text=tag_name)}"
+        return m.group(0)
+
+    escaped = re.sub(r'(&lt;/?cf_)([a-zA-Z0-9_]+)\b', repl_custom_tag, escaped, flags=re.IGNORECASE)
+
+    # 4. File Loads & JS Imports:
+    #    - template="...", src="...", href="..." (cfinclude, cfmodule, <script src>, <link href>)
+    #    - JS ES6 import ... from "..." / require("...") / import("...")
+    def repl_file_attr(m):
+        prefix, quote, file_ref = m.group(1), m.group(2), m.group(3)
+        target = resolve_component_page(file_ref)
+        if target:
+            return f"{prefix}{quote}{make_confluence_link(target, display_text=file_ref)}{quote}"
+        return m.group(0)
+
+    escaped = re.sub(
+        r'(\b(?:template|src|href)\s*=\s*)(&quot;|&#x27;)([^&]+?)(\2)',
+        repl_file_attr,
+        escaped,
+        flags=re.IGNORECASE,
+    )
+
+    escaped = re.sub(
+        r'(\b(?:from|require\s*\(|import\s*\()\s*)(&quot;|&#x27;)([^&]+?)(\2)',
+        repl_file_attr,
+        escaped,
+    )
+
+    # 5. Method Calls:
+    #    - Same-page: this.fn(), variables.fn(), or standalone fn() defined in current file
+    #    - Cross-file: obj.fn() where fn() resolves to a documented method
+    def repl_scoped_call(m):
+        obj_name, fn_name = m.group(1), m.group(2)
+        fn_lower = fn_name.lower()
+
+        # Check same-page scopes first
+        if obj_name.lower() in ("this", "variables", "super"):
+            anchor = page_anchors.get((current_page_title, fn_lower))
+            if anchor:
+                return f"{obj_name}.{make_confluence_link(current_page_title, anchor=anchor, display_text=fn_name)}("
+
+        # Check if obj_name itself matches a component page name (e.g., faxProxy.sendFax())
+        comp_target = resolve_component_page(obj_name)
+        if comp_target:
+            anchor = page_anchors.get((comp_target, fn_lower))
+            link_obj = make_confluence_link(comp_target, display_text=obj_name)
+            link_fn = make_confluence_link(comp_target, anchor=anchor, display_text=fn_name) if anchor else fn_name
+            return f"{link_obj}.{link_fn}("
+
+        # Fallback: if method name is globally unique across codebase, link directly to its anchor
+        matches = all_anchors.get(fn_lower, [])
+        if len(matches) == 1:
+            target_page, anchor = matches[0]
+            return f"{obj_name}.{make_confluence_link(target_page, anchor=anchor, display_text=fn_name)}("
+
+        return m.group(0)
+
+    escaped = re.sub(
+        r'\b([a-zA-Z0-9_]+)\.([a-zA-Z0-9_]+)\s*\(',
+        repl_scoped_call,
+        escaped,
+    )
+
+    # Standalone function calls in same file (e.g., myHelperFunc() in CFScript or JS)
+    def repl_bare_call(m):
+        fn_name = m.group(1)
+        anchor = page_anchors.get((current_page_title, fn_name.lower()))
+        if anchor:
+            return f"{make_confluence_link(current_page_title, anchor=anchor, display_text=fn_name)}("
+        return m.group(0)
+
+    escaped = re.sub(r'(?<![.\w])([a-zA-Z0-9_]+)\s*\(', repl_bare_call, escaped)
+
+    return f'<pre style="background:#f4f5f7;padding:12px;border-radius:4px;overflow-x:auto;"><code>{escaped}</code></pre>'
+
+
+
+def markdown_to_confluence_xhtml(md_text: str, current_page_title: str) -> str:
+    """Pass 2: Convert Markdown to Confluence XHTML with TOC, anchors, and linked code."""
+    # Extract fenced code blocks before Markdown parsing so we can inject links inside them
+    code_blocks = []
+
+    def stash_code(m):
+        code_blocks.append(m.group(2))
+        return f"@@CODEBLOCK_{len(code_blocks) - 1}@@"
+
+    stashed_md = re.sub(r"```([a-zA-Z0-9_-]*)\n(.*?)```", stash_code, md_text, flags=re.S)
+
+    # Convert remaining Markdown to HTML
+    body_html = markdown.markdown(stashed_md, extensions=["tables", "fenced_code"])
+
+    # Add Confluence Anchor macros to H2/H3 headings so headers & methods are linkable
+    def add_heading_anchor(m):
+        tag, inner = m.group(1), m.group(2)
+        clean_name = re.sub(r"<[^>]+>", "", inner).replace("Function:", "").strip()
+        anchor_macro = (
+            f'<ac:structured-macro ac:name="anchor">'
+            f'<ac:parameter ac:name="">{html.escape(clean_name)}</ac:parameter>'
+            f'</ac:structured-macro>'
+        )
+        return f"<{tag}>{anchor_macro}{inner}</{tag}>"
+
+    body_html = re.sub(r"<(h[23])>(.*?)</\1>", add_heading_anchor, body_html, flags=re.S)
+
+    # Restore code blocks with hyperlinked symbols
+    for idx, raw_code in enumerate(code_blocks):
+        linked_pre = linkify_code_block(raw_code, current_page_title)
+        body_html = body_html.replace(f"<p>@@CODEBLOCK_{idx}@@</p>", linked_pre)
+        body_html = body_html.replace(f"@@CODEBLOCK_{idx}@@", linked_pre)
+
+    # Prepend Table of Contents macro
+    toc_macro = '<ac:structured-macro ac:name="toc" /><hr />'
+    return toc_macro + body_html
+
+
+def get_existing_page(title: str) -> tuple[str, int, str] | None:
+    """Returns (page_id, current_version, existing_xhtml) if the page exists, else None."""
+    url = f"{CONFLUENCE_BASE_URL}/rest/api/content"
+    params = {"spaceKey": SPACE_KEY, "title": title, "expand": "version,body.storage"}
+    resp = requests.get(url, auth=AUTH, headers=HEADERS, params=params)
+    resp.raise_for_status()
+    results = resp.json().get("results", [])
+    if not results:
+        return None
+    page = results[0]
+    existing_xhtml = page.get("body", {}).get("storage", {}).get("value", "")
+    return page["id"], page["version"]["number"], existing_xhtml
+
+
+def create_confluence_page(title: str, parent_id: str, xhtml_body: str) -> str:
+    """Creates a new page under parent_id and returns its new page ID."""
+    url = f"{CONFLUENCE_BASE_URL}/rest/api/content"
+    payload = {
+        "type": "page",
+        "title": title,
+        "ancestors": [{"id": parent_id}],
+        "space": {"key": SPACE_KEY},
+        "body": {
+            "storage": {
+                "value": xhtml_body,
+                "representation": "storage",
+            }
+        },
+    }
+    resp = requests.post(url, auth=AUTH, headers=HEADERS, json=payload)
+    resp.raise_for_status()
+    return resp.json()["id"]
+
+def update_confluence_page(page_id: str, title: str, current_version: int, xhtml_body: str):
+    """Updates an existing Confluence page by incrementing its version number."""
+    url = f"{CONFLUENCE_BASE_URL}/rest/api/content/{page_id}"
+    payload = {
+        "id": page_id,
+        "type": "page",
+        "title": title,
+        "version": {"number": current_version + 1},
+        "body": {
+            "storage": {
+                "value": xhtml_body,
+                "representation": "storage",
+            }
+        },
+    }
+    resp = requests.put(url, auth=AUTH, headers=HEADERS, json=payload)
+    resp.raise_for_status()
+
+def publish_directory(root_dir: Path):
+    build_index(root_dir)
+
+    if DRY_RUN:
+        preview_root = Path(DRY_RUN_OUTPUT_DIR)
+        preview_root.mkdir(parents=True, exist_ok=True)
+        print("*** DRY RUN ENABLED — No pages will be created or updated in Confluence ***")
+        print(f"*** Saving previews to: {preview_root} ***\n")
+
+    folder_ids = {".": ROOT_PARENT_ID}
+    created_pages = []
+    updated_pages = []
+    skipped_existing = []
+    unchanged_pages = []
+    would_update = []
+    approve_all = False
+    skip_all = False
+
+    for current_root, dirs, files in os.walk(root_dir):
+        dirs.sort()
+        files.sort()
+        rel_dir = Path(current_root).relative_to(root_dir)
+        rel_dir_key = rel_dir.as_posix()
+
+        # 1. Folder Pages (Never need content overwrite since they just hold the children macro)
+        if rel_dir_key != ".":
+            parent_key = rel_dir.parent.as_posix()
+            parent_id = folder_ids[parent_key]
+            folder_title = rel_dir_key
+
+            existing = get_existing_page(folder_title)
+            if existing:
+                folder_ids[rel_dir_key] = existing[0]
+                skipped_existing.append(f"[Folder] {folder_title}")
+            elif DRY_RUN:
+                folder_ids[rel_dir_key] = f"DRY_RUN_ID_{folder_title}"
+                created_pages.append(f"[Folder] {folder_title} (under {parent_id})")
+            else:
+                folder_body = '<ac:structured-macro ac:name="children" />'
+                new_id = create_confluence_page(folder_title, parent_id, folder_body)
+                folder_ids[rel_dir_key] = new_id
+                created_pages.append(f"[Folder] {folder_title}")
+
+        # 2. Markdown File Pages
+        current_parent_id = folder_ids[rel_dir_key]
+        for fname in files:
+            if not fname.endswith(".md"):
+                continue
+
+            full_path = Path(current_root) / fname
+            rel_path = full_path.relative_to(root_dir).as_posix()
+            page_title = page_title_map[rel_path]
+
+            md_text = full_path.read_text(encoding="utf-8")
+            xhtml_body = markdown_to_confluence_xhtml(md_text, page_title)
+
+            existing = get_existing_page(page_title)
+
+            if DRY_RUN:
+                preview_file = Path(DRY_RUN_OUTPUT_DIR) / f"{rel_path[:-3]}.confluence"
+                preview_file.parent.mkdir(parents=True, exist_ok=True)
+                preview_file.write_text(xhtml_body, encoding="utf-8")
+
+                if existing:
+                    if normalize_xhtml(existing[2]) == normalize_xhtml(xhtml_body):
+                        unchanged_pages.append(rel_path)
+                    else:
+                        would_update.append(f"{rel_path} (v{existing[1]} -> v{existing[1] + 1})")
+                else:
+                    created_pages.append(f"{rel_path} -> Title: '{page_title}'")
+                continue
+
+            # Live Run: Auto-skip identical pages, otherwise ask for approval
+            if existing:
+                page_id, current_ver, existing_xhtml = existing
+
+                if normalize_xhtml(existing_xhtml) == normalize_xhtml(xhtml_body):
+                    unchanged_pages.append(rel_path)
+                    continue
+
+                if skip_all:
+                    skipped_existing.append(rel_path)
+                    continue
+
+                if not approve_all:
+                    while True:
+                        choice = input(
+                            f"\nPage '{page_title}' has changes (v{current_ver}). "
+                            f"Update? [y]es / [n]o / [d]iff / [a]ll / [s]kip all: "
+                        ).strip().lower()
+
+                        if choice == "d":
+                            show_xhtml_diff(page_title, existing_xhtml, xhtml_body)
+                            continue
+                        if choice == "a":
+                            approve_all = True
+                            break
+                        if choice == "s":
+                            skip_all = True
+                            skipped_existing.append(rel_path)
+                            break
+                        if choice == "y":
+                            break
+                        if choice == "n":
+                            skipped_existing.append(rel_path)
+                            break
+                        print("  Invalid choice. Enter y, n, d, a, or s.")
+
+                    if skip_all or choice == "n":
+                        continue
+
+                update_confluence_page(page_id, page_title, current_ver, xhtml_body)
+                updated_pages.append(f"{rel_path} (v{current_ver} -> v{current_ver + 1})")
+            else:
+                create_confluence_page(page_title, current_parent_id, xhtml_body)
+                created_pages.append(rel_path)
+
+    # Summary Report
+    print(f"\n=== {'Would Create' if DRY_RUN else 'Created'} ({len(created_pages)}) ===")
+    for item in created_pages:
+        print(f"  + {item}")
+
+    if DRY_RUN:
+        print(f"\n=== Would Prompt to Update ({len(would_update)}) ===")
+        for item in would_update:
+            print(f"  ~ {item}")
+    else:
+        print(f"\n=== Updated ({len(updated_pages)}) ===")
+        for item in updated_pages:
+            print(f"  ~ {item}")
+
+    print(f"\n=== Unchanged - Auto-Skipped ({len(unchanged_pages)}) ===")
+    for item in unchanged_pages:
+        print(f"  = {item}")
+
+    print(f"\n=== Skipped ({len(skipped_existing)}) ===")
+    for item in skipped_existing:
+        print(f"  - {item}")
+
+def normalize_xhtml(xhtml_str: str) -> str:
+    """Normalizes minor Confluence storage whitespace so identical pages aren't flagged as changed."""
+    s = re.sub(r"\s+", " ", xhtml_str).strip()
+    s = re.sub(r"\s*/>", "/>", s)
+    return s
+
+CODE_EXTENSIONS = {".cfc", ".cfm", ".cfml", ".js", ".ts", ".html", ".htm"}
+
+def build_code_index(code_root: Path):
+    """Indexes raw source files in the workspace so --tree-only can trace any open file."""
+    for current_root, dirs, files in os.walk(code_root):
+        dirs[:] = [d for d in sorted(dirs) if d not in ("docs", ".git", "node_modules", "__pycache__", ".vscode")]
+        for fname in sorted(files):
+            if Path(fname).suffix.lower() not in CODE_EXTENSIONS:
+                continue
+            full_path = Path(current_root) / fname
+            rel_path = full_path.relative_to(code_root).as_posix()
+
+            page_title_map[rel_path] = rel_path
+            base_name = fname.lower()
+            symbol_to_page[base_name] = rel_path
+            symbol_to_page[Path(base_name).stem] = rel_path
+
+def extract_raw_code_dependencies(code_text: str, current_title: str) -> list[str]:
+    """Scans raw CFML/CFScript/JS source code directly for component and file references."""
+    deps = set()
+    patterns = [
+        r'\b(?:[a-zA-Z0-9_]+\.)*objFactory\.new\s*\(\s*["\']([^"\']+)["\']',
+        r'\bcreateObject\s*\(\s*["\']component["\']\s*,\s*["\']([^"\']+)["\']',
+        r'\bnew\s+([a-zA-Z0-9_.]+)\s*\(',
+        r'<cf(?:object|invoke)\b[^>]*?\bcomponent\s*=\s*["\']([^"\']+)["\']',
+        r'</?cf_([a-zA-Z0-9_]+)\b',
+        r'\b(?:template|src|href)\s*=\s*["\']([^"\']+)["\']',
+        r'\b(?:from|require\s*\(|import\s*\()\s*["\']([^"\']+)["\']',
+    ]
+    for pat in patterns:
+        for match in re.finditer(pat, code_text, flags=re.IGNORECASE):
+            target = resolve_component_page(match.group(1))
+            if target and target != current_title:
+                deps.add(target)
+    return sorted(deps)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Publish Markdown docs to Confluence.")
+    parser.add_argument(
+        "--source-dir",
+        default=SOURCE_DIR,
+        help="Directory containing the Markdown files to upload.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview XHTML output locally without creating pages in Confluence.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=DRY_RUN_OUTPUT_DIR,
+        help="Directory to write XHTML preview files during a dry run.",
+    )
+    parser.add_argument(
+        "--tree-only",
+        action="store_true",
+        help="Generate only the recursive Confluence dependency tree locally without calling Confluence API.",
+    )
+    parser.add_argument(
+        "--copy",
+        action="store_true",
+        help="Copy the generated dependency tree to the Windows clipboard.",
+    )
+    parser.add_argument(
+        "--root-file",
+        default=None,
+        help="Optional active file path to use as the root of the dependency tree.",
+    )
+    args = parser.parse_args()
+
+    SOURCE_DIR = args.source_dir
+    DRY_RUN = args.dry_run
+    DRY_RUN_OUTPUT_DIR = args.output_dir
+
+    if args.tree_only:
+        if not args.root_file:
+            print("Error: --root-file is required when running --tree-only.")
+            sys.exit(1)
+
+        code_root = Path(SOURCE_DIR).resolve()
+        target_path = Path(args.root_file).resolve()
+
+        if not target_path.exists():
+            print(f"Error: File not found: {target_path}")
+            sys.exit(1)
+
+        ascii_tree, tree_xhtml = build_code_dependency_tree(code_root, target_path)
+
+        print("\n=== Component Dependency Tree Preview ===\n")
+        print(ascii_tree)
+        print("\n=========================================\n")
+
+        approve = input("Approve and append this checklist to a Confluence page? [y/n]: ").strip().lower()
+        if approve != "y":
+            print("Cancelled — no changes made to Confluence.")
+            sys.exit(0)
+
+        page_input = input("Paste the Confluence page URL (or numeric Page ID): ").strip()
+        id_match = re.search(r"/pages/(\d+)", page_input) or re.fullmatch(r"(\d+)", page_input)
+
+        if not id_match:
+            print("Error: Could not find a valid Confluence Page ID in that URL.")
+            sys.exit(1)
+
+        target_page_id = id_match.group(1)
+
+        url = f"{CONFLUENCE_BASE_URL}/rest/api/content/{target_page_id}"
+        resp = requests.get(url, auth=AUTH, headers=HEADERS, params={"expand": "version,body.storage"})
+        resp.raise_for_status()
+        page_data = resp.json()
+
+        title = page_data["title"]
+        current_ver = page_data["version"]["number"]
+        existing_body = page_data.get("body", {}).get("storage", {}).get("value", "")
+
+        combined_body = f"{existing_body}<hr />{tree_xhtml}"
+        update_confluence_page(target_page_id, title, current_ver, combined_body)
+        print(f"\nSuccess! Appended dependency checklist to '{title}' (v{current_ver} -> v{current_ver + 1}).")
+    else:
+        publish_directory(Path(SOURCE_DIR))
