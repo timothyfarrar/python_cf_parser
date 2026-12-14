@@ -1872,6 +1872,10 @@ def _suggest_path(checks, resource, id_name):
         slug = _button_slug(check["name"]) or "action"
     else:
         slug = _kebab(check["name"]) or "action"
+        if check["scope"] == "form" and _is_id_name(check["name"]) and not _is_row_id(check["name"], resource):
+            slug = re.sub(r"-id$", "", slug) or "action"
+            if not id_name:
+                path += "/{" + check["name"] + "}"
     return path + "/" + slug
 
 
@@ -1905,7 +1909,8 @@ def _review_candidates(review, endpoints, page_inputs, resource, has_id):
             name = check["name"].lower()
             if name in {"submit", "fieldnames", "button"}:
                 continue
-            if _is_id_name(name):
+            # url.id is the record key. A form field that merely ends in ID is still a branch.
+            if check["scope"] == "url" and _is_id_name(name):
                 continue
             interesting.append(check)
         if not interesting:
