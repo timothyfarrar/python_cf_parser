@@ -147,7 +147,7 @@ def extract_file_dependencies(md_text: str, current_page_title: str) -> list[str
     return sorted(deps)
 
 
-def build_code_dependency_tree(code_root: Path, target_path: Path) -> tuple[str, str]:
+def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=None, root_label=None) -> tuple[str, str]:
     """Builds a recursive ASCII preview and Confluence XHTML task list starting from target_path."""
     build_code_index(code_root)
 
@@ -165,7 +165,9 @@ def build_code_dependency_tree(code_root: Path, target_path: Path) -> tuple[str,
             dep_graph[rel_path] = extract_raw_code_dependencies(
                 full_p.read_text(encoding="utf-8", errors="ignore"), rel_path
             )
-    if root_title not in dep_graph:
+    if root_source is not None:
+        dep_graph[root_title] = extract_raw_code_dependencies(root_source, root_title)
+    elif root_title not in dep_graph:
         dep_graph[root_title] = extract_raw_code_dependencies(
             target_path.read_text(encoding="utf-8", errors="ignore"), root_title
         )
@@ -178,15 +180,16 @@ def build_code_dependency_tree(code_root: Path, target_path: Path) -> tuple[str,
         "<ac:task-list>",
     ]
 
-    def render_node(page_title: str, depth: int, path_stack: set[str]):
+    def render_node(page_title: str, depth: int, path_stack: set[str], display_name=None):
         nonlocal task_counter
+        shown = display_name or page_title
         xhtml_indent = "&nbsp;" * (depth * 6)
         xhtml_branch = "&#8627; " if depth > 0 else ""
         ascii_prefix = ("    " * depth) + ("└── " if depth > 0 else "")
-        link = make_confluence_link(page_title, display_text=page_title)
+        link = make_confluence_link(page_title, display_text=shown)
 
         if page_title in path_stack:
-            ascii_lines.append(f"{ascii_prefix}[ ] {page_title} (circular reference)")
+            ascii_lines.append(f"{ascii_prefix}[ ] {shown} (circular reference)")
             xhtml_lines.append(
                 f"<ac:task><ac:task-id>{task_counter}</ac:task-id>"
                 f"<ac:task-status>incomplete</ac:task-status>"
@@ -195,7 +198,7 @@ def build_code_dependency_tree(code_root: Path, target_path: Path) -> tuple[str,
             task_counter += 1
             return
 
-        ascii_lines.append(f"{ascii_prefix}[ ] {page_title}")
+        ascii_lines.append(f"{ascii_prefix}[ ] {shown}")
         xhtml_lines.append(
             f"<ac:task><ac:task-id>{task_counter}</ac:task-id>"
             f"<ac:task-status>incomplete</ac:task-status>"
@@ -207,7 +210,7 @@ def build_code_dependency_tree(code_root: Path, target_path: Path) -> tuple[str,
         for child in dep_graph.get(page_title, []):
             render_node(child, depth + 1, next_stack)
 
-    render_node(root_title, 0, set())
+    render_node(root_title, 0, set(), root_label)
     xhtml_lines.append("</ac:task-list>")
     return "\n".join(ascii_lines), "\n".join(xhtml_lines)
 
@@ -582,8 +585,142 @@ def normalize_xhtml(xhtml_str: str) -> str:
 
 CODE_EXTENSIONS = {".cfc", ".cfm", ".cfml", ".js", ".ts", ".html", ".htm"}
 
+def _line_of(text, index):
+    return text.count("\n", 0, index) + 1
+
+
+def _match_brace(text, open_index):
+    """Return the index just after the closing brace that matches text[open_index]."""
+    depth = 0
+    i = open_index
+    quote = None
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "/" and text.startswith("//", i):
+            i = text.find("\n", i)
+            if i < 0:
+                return len(text)
+            continue
+        if ch == "/" and text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = len(text) if end < 0 else end + 2
+            continue
+        if ch == "<" and text.startswith("<!---", i):
+            end = text.find("--->", i + 5)
+            i = len(text) if end < 0 else end + 4
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def functions_in(text):
+    """Tag and script functions, with body offsets into the original file text."""
+    found = []
+    stack = []
+    for match in re.finditer(r"<(/?)cffunction\b([^>]*)>", text, re.I):
+        if match.group(1):
+            if not stack:
+                continue
+            start, name, body_start = stack.pop()
+            found.append({
+                "name": name,
+                "start": start,
+                "end": match.end(),
+                "body_start": body_start,
+                "body_end": match.start(),
+            })
+            continue
+        name_match = re.search(r'\bname\s*=\s*["\']([^"\']+)["\']', match.group(2), re.I)
+        stack.append((match.start(), name_match.group(1) if name_match else "unnamed", match.end()))
+
+    script_fn = re.compile(
+        r"(?:(?:public|private|remote|package)\s+)?(?:[A-Za-z_][\w.]*\s+)?function\s+([A-Za-z_][\w]*)\s*\([^)]*\)\s*\{",
+        re.I,
+    )
+    for match in script_fn.finditer(text):
+        end = _match_brace(text, match.end() - 1)
+        found.append({
+            "name": match.group(1),
+            "start": match.start(),
+            "end": end,
+            "body_start": match.end(),
+            "body_end": max(match.end(), end - 1),
+        })
+    return found
+
+
+def enclosing_function(text, line_number):
+    """The innermost function whose span covers this 1-based line."""
+    try:
+        line = int(line_number)
+    except (TypeError, ValueError):
+        return None
+    matches = []
+    for fn in functions_in(text):
+        if _line_of(text, fn["start"]) <= line <= _line_of(text, max(fn["start"], fn["end"] - 1)):
+            matches.append(fn)
+    if not matches:
+        return None
+    matches.sort(key=lambda fn: fn["end"] - fn["start"])
+    return matches[0]
+
+
+def function_dependency_source(text, fn):
+    """Function body plus same-file functions it calls, for the file-tree scan."""
+    functions = functions_in(text)
+    by_name = {}
+    for item in functions:
+        by_name.setdefault(item["name"].lower(), item)
+    seen = set()
+    chunks = []
+
+    def walk(item):
+        key = item["name"].lower()
+        if key in seen:
+            return
+        seen.add(key)
+        body = text[item["body_start"]:item["body_end"]]
+        chunks.append(body)
+        for call in re.finditer(r"\b([A-Za-z_][\w]*)\s*\(", body):
+            other = by_name.get(call.group(1).lower())
+            if other:
+                walk(other)
+        for invoke in re.finditer(r"<cfinvoke\b([^>]*)>", body, re.I):
+            attrs = invoke.group(1)
+            if re.search(r"\bcomponent\s*=", attrs, re.I):
+                continue
+            method = re.search(r'\bmethod\s*=\s*["\']([^"\']+)["\']', attrs, re.I)
+            if method:
+                other = by_name.get(method.group(1).lower())
+                if other:
+                    walk(other)
+
+    walk(fn)
+    return "\n".join(chunks)
+
+
 def build_code_index(code_root: Path):
     """Indexes raw source files in the workspace so --tree-only can trace any open file."""
+    page_title_map.clear()
+    symbol_to_page.clear()
     for current_root, dirs, files in os.walk(code_root):
         dirs[:] = [d for d in sorted(dirs) if d not in ("docs", ".git", "node_modules", "__pycache__", ".vscode")]
         for fname in sorted(files):
@@ -648,6 +785,12 @@ if __name__ == "__main__":
         default=None,
         help="Optional active file path to use as the root of the dependency tree.",
     )
+    parser.add_argument(
+        "--function-line",
+        type=int,
+        default=None,
+        help="1-based cursor line. With --tree-only, the tree starts at the function on this line.",
+    )
     args = parser.parse_args()
 
     SOURCE_DIR = args.source_dir
@@ -666,11 +809,31 @@ if __name__ == "__main__":
             print(f"Error: File not found: {target_path}")
             sys.exit(1)
 
-        ascii_tree, tree_xhtml = build_code_dependency_tree(code_root, target_path)
+        root_source = None
+        root_label = None
+        if args.function_line:
+            source_text = target_path.read_text(encoding="utf-8", errors="ignore")
+            fn = enclosing_function(source_text, args.function_line)
+            if not fn:
+                print("Cursor is not inside a function.", file=sys.stderr)
+                sys.exit(1)
+            root_source = function_dependency_source(source_text, fn)
+            try:
+                rel = target_path.relative_to(code_root).as_posix()
+            except ValueError:
+                rel = target_path.name
+            root_label = "{} :: {}".format(rel, fn["name"])
+
+        ascii_tree, tree_xhtml = build_code_dependency_tree(
+            code_root, target_path, root_source=root_source, root_label=root_label
+        )
 
         print("\n=== Component Dependency Tree Preview ===\n")
         print(ascii_tree)
         print("\n=========================================\n")
+
+        if args.function_line:
+            sys.exit(0)
 
         approve = input("Approve and append this checklist to a Confluence page? [y/n]: ").strip().lower()
         if approve != "y":
