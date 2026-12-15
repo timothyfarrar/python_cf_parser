@@ -18,7 +18,7 @@ The second argument is the folder to write into:
 python3 cf_api.py page.cfm /path/to/output
 ```
 
-That writes `page.api.md` in that folder. Leave it off, or pass `/docs` or `\docs`, and the file goes in a `docs` folder next to `page.cfm`. `--out report.md` writes one named file. `--stdout` prints the markdown instead of writing a file. `--json` prints the same report as JSON.
+That writes `page.api.md` in that folder. Add `--json` and the same folder gets `page.api.json`. Leave the folder off, or pass `/docs` or `\docs`, and the file goes in a `docs` folder next to `page.cfm`. `--out report.md` writes one named file. `--stdout` prints instead of writing a file.
 
 On Windows, use `python` in place of `python3`.
 
@@ -56,7 +56,7 @@ On a `.cfc`, public functions become their own endpoints. On a `.cfm`, only `acc
 
 ## VS Code task
 
-The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The argument after `${file}` is the output folder. Change `${workspaceFolder}/docs` to the folder you want. **Infer API endpoints** writes `<filename>.api.md` there.
+The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The argument after `${file}` is the output folder. Change `${workspaceFolder}/docs` to the folder you want. **Infer API endpoints** writes `<filename>.api.md` there. **Infer API endpoints (JSON)** writes `<filename>.api.json` there.
 
 ```json
 {
@@ -93,6 +93,7 @@ The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.
       "args": [
         "cf_api.py",
         "${file}",
+        "${workspaceFolder}/docs",
         "--json"
       ],
       "options": {
@@ -112,7 +113,7 @@ The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.
 }
 ```
 
-`${file}` is the file open in the editor. The next argument is the output folder, so both tasks write `<filename>.api.md` there. The working directory is `python_cf_parser` so `cf_api.py` can import the parser next to it. The terminal prints the path of the markdown file.
+`${file}` is the file open in the editor. The next argument is the output folder. The markdown task writes `<filename>.api.md` there, and the JSON task writes `<filename>.api.json` there. The working directory is `python_cf_parser` so `cf_api.py` can import the parser next to it. The terminal prints the path of the file.
 
 Highlight a block and run **This should be an endpoint**. The terminal asks for the HTTP method and path, then adds that endpoint to the same `.api.md` file. The task passes the selection straight through, so quotes and line breaks in the ColdFusion stay intact.
 

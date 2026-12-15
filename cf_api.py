@@ -2776,20 +2776,20 @@ def analyze_file(path):
     return report
 
 
-def _api_dest(source, out_dir):
-    """Write <name>.api.md into the folder the task passes in."""
+def _api_dest(source, out_dir, suffix=".api.md"):
+    """Write <name><suffix> into the folder the task passes in."""
     source_path = Path(source)
     text = (out_dir or "").strip()
     if not text or text in ("\\docs", "/docs"):
         folder = source_path.resolve().parent / "docs"
     else:
         dest = Path(text)
-        if not text.endswith(("/", "\\")) and dest.suffix.lower() == ".md" and not dest.is_dir():
+        if not text.endswith(("/", "\\")) and dest.suffix.lower() in (".md", ".json") and not dest.is_dir():
             dest.parent.mkdir(parents=True, exist_ok=True)
             return dest
         folder = dest
     folder.mkdir(parents=True, exist_ok=True)
-    return folder / (source_path.stem + ".api.md")
+    return folder / (source_path.stem + suffix)
 
 
 def _snippet_plan(snippet, source_name):
@@ -2987,7 +2987,13 @@ def main(argv):
         return 1
     prompt_for_unassigned(report)
     if as_json:
-        print(json.dumps(report, indent=2))
+        payload = json.dumps(report, indent=2) + "\n"
+        if to_stdout:
+            print(payload, end="")
+            return 0
+        dest = _api_dest(args[0], out, ".api.json")
+        dest.write_text(payload, encoding="utf-8")
+        print("Wrote {}".format(dest))
         return 0
     text = render_markdown(report)
     if to_stdout:
