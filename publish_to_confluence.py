@@ -211,52 +211,22 @@ def _load_dependency_index(code_root, target_path):
 
 def _render_dependency_lines(root_title, root_deps, file_deps, root_label=None, as_tokens=False):
     """Render one tree. A file already on the path, or already expanded, is not walked again."""
-    task_counter = 1
     ascii_lines = []
-    xhtml_lines = [
-        "<h2>Component Dependency Review Checklist</h2>",
-        "<p>Recursive dependency tree generated from code references. Check off items as reviewed.</p>",
-        "<ac:task-list>",
-    ]
     expanded = set()
 
     def render_node(page_title, depth, path_stack, display_name=None):
-        nonlocal task_counter
         shown = display_name or page_title
         if as_tokens and not display_name:
             ascii_shown = "[[dep:{}]]".format(page_title)
         else:
             ascii_shown = shown
-        xhtml_indent = "&nbsp;" * (depth * 6)
-        xhtml_branch = "&#8627; " if depth > 0 else ""
         ascii_prefix = ("    " * depth) + ("└── " if depth > 0 else "")
         if not as_tokens:
             ascii_prefix += "[ ] "
-        link = make_confluence_link(page_title, display_text=page_title if as_tokens else shown)
         circular = page_title in path_stack
-
-        if circular:
-            ascii_lines.append("{}{} (circular reference)".format(ascii_prefix, ascii_shown))
-            xhtml_lines.append(
-                "<ac:task><ac:task-id>{}</ac:task-id>"
-                "<ac:task-status>incomplete</ac:task-status>"
-                "<ac:task-body>{}{}{} <em>(circular reference)</em></ac:task-body></ac:task>".format(
-                    task_counter, xhtml_indent, xhtml_branch, link
-                )
-            )
-            task_counter += 1
-            return
-
-        ascii_lines.append("{}{}".format(ascii_prefix, ascii_shown))
-        xhtml_lines.append(
-            "<ac:task><ac:task-id>{}</ac:task-id>"
-            "<ac:task-status>incomplete</ac:task-status>"
-            "<ac:task-body>{}{}{}</ac:task-body></ac:task>".format(
-                task_counter, xhtml_indent, xhtml_branch, link
-            )
-        )
-        task_counter += 1
-        if page_title in expanded:
+        suffix = " (circular reference)" if circular else ""
+        ascii_lines.append("{}{}{}".format(ascii_prefix, ascii_shown, suffix))
+        if circular or page_title in expanded:
             return
         expanded.add(page_title)
         children = root_deps if depth == 0 else file_deps(page_title)
@@ -265,8 +235,14 @@ def _render_dependency_lines(root_title, root_deps, file_deps, root_label=None, 
             render_node(child, depth + 1, next_stack)
 
     render_node(root_title, 0, set(), root_label)
-    xhtml_lines.append("</ac:task-list>")
-    return "\n".join(ascii_lines), "\n".join(xhtml_lines)
+    ascii_tree = "\n".join(ascii_lines)
+    checklist = dependency_tree_checklist(ascii_tree, [0]) or "<ac:task-list></ac:task-list>"
+    xhtml = "\n".join([
+        "<h2>Component Dependency Review Checklist</h2>",
+        "<p>Recursive dependency tree generated from code references. Check off items as reviewed.</p>",
+        checklist,
+    ])
+    return ascii_tree, xhtml
 
 
 def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=None, root_label=None, as_tokens=False) -> tuple[str, str]:
@@ -320,6 +296,68 @@ def linkify_dep_tokens(text):
         return make_confluence_link(target, display_text=raw)
 
     return re.sub(r"\[\[dep:([^\]]+)\]\]", repl, text)
+
+
+_DEP_TREE_LINE = re.compile(
+    r"^(?P<indent> *)"
+    r"(?P<branch>└── )?"
+    r"(?P<box>\[ \] )?"
+    r"(?P<body>(?:\[\[dep:[^\]]+\]\]|\S+)(?: :: \S+)?)"
+    r"(?: \(circular reference\))?$"
+)
+
+
+def _linked_dep(raw):
+    """Confluence link for a dependency path. Unresolved paths stay plain text."""
+    linked = linkify_dep_tokens("[[dep:{}]]".format(raw))
+    if linked == raw:
+        return html.escape(raw)
+    return linked
+
+
+def _checklist_label(body):
+    match = re.match(r"^(?:\[\[dep:([^\]]+)\]\]|(\S+))(.*)$", body)
+    raw = (match.group(1) or match.group(2)).strip()
+    return _linked_dep(raw) + html.escape(match.group(3) or "")
+
+
+def dependency_tree_checklist(code_text, task_ids):
+    """Turn a dependency-tree block into a Confluence checklist.
+
+    Returns None when the block is ordinary code. task_ids is a one-item list
+    so ids stay unique across every tree on the page.
+    """
+    content = [line.rstrip() for line in code_text.splitlines() if line.strip()]
+    if not content:
+        return None
+    parsed = []
+    for line in content:
+        match = _DEP_TREE_LINE.match(line)
+        if not match:
+            return None
+        if not (match.group("branch") or match.group("box") or "[[dep:" in match.group("body")):
+            return None
+        parsed.append((
+            len(match.group("indent")) // 4,
+            match.group("body"),
+            line.rstrip().endswith("(circular reference)"),
+        ))
+    lines = ["<ac:task-list>"]
+    for depth, body, circular in parsed:
+        task_ids[0] += 1
+        indent = "&nbsp;" * (depth * 6)
+        branch = "&#8627; " if depth > 0 else ""
+        note = " <em>(circular reference)</em>" if circular else ""
+        lines.append(
+            "<ac:task><ac:task-id>{}</ac:task-id>"
+            "<ac:task-status>incomplete</ac:task-status>"
+            "<ac:task-body>{}{}{}{}</ac:task-body></ac:task>".format(
+                task_ids[0], indent, branch, _checklist_label(body), note
+            )
+        )
+    lines.append("</ac:task-list>")
+    return "\n".join(lines)
+
 
 def linkify_code_block(code_text: str, current_page_title: str) -> str:
     """Escapes code and injects <ac:link> tags for CFML, CFScript, Custom Tags, and JS."""
@@ -484,11 +522,18 @@ def markdown_to_confluence_xhtml(md_text: str, current_page_title: str) -> str:
 
     body_html = re.sub(r"<(h[23])>(.*?)</\1>", add_heading_anchor, body_html, flags=re.S)
 
-    # Restore code blocks with hyperlinked symbols
+    # Restore code blocks. Dependency trees become checklists; other blocks stay code.
+    task_ids = [0]
     for idx, raw_code in enumerate(code_blocks):
-        linked_pre = linkify_code_block(raw_code, current_page_title)
-        body_html = body_html.replace(f"<p>@@CODEBLOCK_{idx}@@</p>", linked_pre)
-        body_html = body_html.replace(f"@@CODEBLOCK_{idx}@@", linked_pre)
+        replacement = dependency_tree_checklist(raw_code, task_ids)
+        if replacement is None:
+            replacement = linkify_code_block(raw_code, current_page_title)
+
+        def put(match, repl=replacement):
+            return repl
+
+        body_html = re.sub(r"<p>\s*@@CODEBLOCK_{}@@\s*</p>".format(idx), put, body_html, count=1)
+        body_html = body_html.replace("@@CODEBLOCK_{}@@".format(idx), replacement)
 
     body_html = linkify_dep_tokens(body_html)
 
