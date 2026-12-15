@@ -206,15 +206,36 @@ def _load_dependency_index(code_root, target_path):
             code_root=code_root,
         )
 
+    file_deps.search_roots = search_roots
+    file_deps.code_root = code_root
     return root_title, file_deps, direct_deps
+
+
+def iter_dependency_nodes(root_title, root_deps, file_deps):
+    """Walk a dependency tree once. The same rules decide which files docs include."""
+    expanded = set()
+
+    def walk(key, path_stack, depth):
+        circular = key in path_stack
+        yield key, depth, circular
+        if circular or key in expanded:
+            return
+        expanded.add(key)
+        children = root_deps if depth == 0 else file_deps(key)
+        next_stack = path_stack | {key}
+        for child in children:
+            yield from walk(child, next_stack, depth + 1)
+
+    yield from walk(root_title, set(), 0)
 
 
 def _render_dependency_lines(root_title, root_deps, file_deps, root_label=None, as_tokens=False):
     """Render one tree. A file already on the path, or already expanded, is not walked again."""
     ascii_lines = []
-    expanded = set()
-
-    def render_node(page_title, depth, path_stack, display_name=None):
+    first = True
+    for page_title, depth, circular in iter_dependency_nodes(root_title, root_deps, file_deps):
+        display_name = root_label if first else None
+        first = False
         shown = display_name or page_title
         if as_tokens and not display_name:
             ascii_shown = "[[dep:{}]]".format(page_title)
@@ -223,18 +244,8 @@ def _render_dependency_lines(root_title, root_deps, file_deps, root_label=None, 
         ascii_prefix = ("    " * depth) + ("└── " if depth > 0 else "")
         if not as_tokens:
             ascii_prefix += "[ ] "
-        circular = page_title in path_stack
         suffix = " (circular reference)" if circular else ""
         ascii_lines.append("{}{}{}".format(ascii_prefix, ascii_shown, suffix))
-        if circular or page_title in expanded:
-            return
-        expanded.add(page_title)
-        children = root_deps if depth == 0 else file_deps(page_title)
-        next_stack = path_stack | {page_title}
-        for child in children:
-            render_node(child, depth + 1, next_stack)
-
-    render_node(root_title, 0, set(), root_label)
     ascii_tree = "\n".join(ascii_lines)
     checklist = dependency_tree_checklist(ascii_tree, [0]) or "<ac:task-list></ac:task-list>"
     xhtml = "\n".join([
@@ -275,6 +286,69 @@ def function_trees_markdown(source_path, code_root):
         )
         trees[name] = ascii_tree
     return trees
+
+
+def _dependency_kind(key):
+    name = key.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name.endswith(".cfc"):
+        return "CFC Component"
+    if name.endswith((".cfm", ".cfml")):
+        return "Template Include"
+    if name.endswith(".js"):
+        return "JavaScript"
+    if name.endswith(".css"):
+        return "Stylesheet (CSS)"
+    if "." in name and not name.endswith((".htm", ".html")):
+        return "CFC Component"
+    return "File"
+
+
+def _dependency_row(key):
+    return {"type": _dependency_kind(key), "target": key, "detail": key}
+
+
+def dependency_rows_from_source(file_path, content, code_root=None):
+    """Direct files referenced by this source, using the dependency-tree scan."""
+    file_path = Path(file_path).resolve()
+    if code_root is None:
+        code_root = file_path.parent
+    _root_title, _file_deps, direct_deps = _load_dependency_index(code_root, file_path)
+    return [_dependency_row(key) for key in direct_deps(content)]
+
+
+def included_files(entry_file, code_root):
+    """ColdFusion files reached from entry_file by the same walk as the dependency tree.
+
+    Returns (files, rows_by_file). rows_by_file maps each file to its direct references.
+    """
+    entry = Path(entry_file).resolve()
+    code_root = Path(code_root).resolve()
+    root_title, file_deps, _direct_deps = _load_dependency_index(code_root, entry)
+    search_roots = file_deps.search_roots
+    root_deps = file_deps(root_title)
+    doc_ext = {".cfc", ".cfm", ".cfml"}
+    files = []
+    rows = {}
+    seen = set()
+
+    def add(path, keys):
+        path = Path(path).resolve()
+        if not path.is_file() or path.suffix.lower() not in doc_ext:
+            return
+        if path not in seen:
+            seen.add(path)
+            files.append(path)
+        rows.setdefault(path, [_dependency_row(key) for key in keys])
+
+    add(entry, root_deps)
+    for key, depth, _circular in iter_dependency_nodes(root_title, root_deps, file_deps):
+        path = entry if key == root_title else _file_for_key(key, code_root, search_roots)
+        if path is None:
+            continue
+        keys = root_deps if depth == 0 else file_deps(key)
+        add(path, keys)
+    files.sort(key=lambda path: (path != entry, str(path).lower()))
+    return files, rows
 
 
 def linkify_dep_tokens(text):
@@ -1119,6 +1193,127 @@ def _switch_blocks(text):
     return blocks
 
 
+def _file_from_url(raw):
+    """Path portion of a navigation URL. Query strings and anchors are not part of the file."""
+    raw = (raw or "").strip()
+    if not raw or raw.lower().startswith(("http://", "https://", "//", "javascript:", "mailto:", "about:")):
+        return ""
+    raw = raw.split("?")[0].split("#")[0].strip()
+    if not raw or raw.endswith(("/", "\\", ".")):
+        return ""
+    if any(ch in raw for ch in " (){}[]"):
+        return ""
+    return raw
+
+
+def _call_args(text, open_paren):
+    """Arguments of the call whose opening parenthesis is at open_paren."""
+    args = []
+    start = open_paren + 1
+    i = start
+    quote = None
+    depth = 1
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                if i + 1 < len(text) and text[i + 1] == quote:
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                args.append(text[start:i].strip())
+                return args
+        elif ch == "," and depth == 1:
+            args.append(text[start:i].strip())
+            start = i + 1
+        i += 1
+    return args
+
+
+def _assignment_value(text, start):
+    i = start
+    while i < len(text) and text[i] in " \t\r\n":
+        i += 1
+    if i >= len(text):
+        return ""
+    j = i
+    quote = None
+    while j < len(text):
+        ch = text[j]
+        if quote:
+            if ch == quote:
+                if j + 1 < len(text) and text[j + 1] == quote:
+                    j += 2
+                    continue
+                quote = None
+            j += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            j += 1
+            continue
+        if ch in ";\n":
+            break
+        j += 1
+    return text[i:j].strip()
+
+
+def _add_url_assigned(text, expr, add):
+    name = expr.split(".")[-1]
+    pattern = r'(?<![\w])%s\s*=\s*["\']([^"\']+)["\']' % re.escape(name)
+    for match in re.finditer(pattern, text, re.I):
+        path = _file_from_url(match.group(1))
+        if path and _looks_like_path(path):
+            add(path, True)
+
+
+def _add_navigation_expr(text, expr, add):
+    expr = (expr or "").strip().rstrip(";").strip()
+    if not expr or expr.lower() in ("window.location", "window.location.href", "location", "location.href"):
+        return
+    literals = re.findall(r'["\']([^"\']*)["\']', expr)
+    quoted_only = re.fullmatch(
+        r'(?:["\'][^"\']*["\']\s*(?:&|\+)\s*)*["\'][^"\']*["\']',
+        expr,
+    )
+    if literals and quoted_only:
+        path = _file_from_url("".join(literals))
+        if path and _looks_like_path(path):
+            add(path, True)
+        return
+    if literals and expr[0] in ("'", '"'):
+        path = _file_from_url(literals[0])
+        if path and _looks_like_path(path):
+            add(path, True)
+        return
+    if re.fullmatch(r"[A-Za-z_][\w.]*", expr):
+        _add_url_assigned(text, expr, add)
+
+
+def _add_window_navigation(text, add):
+    for match in re.finditer(r"\bwindow\.open\s*\(", text, re.I):
+        args = _call_args(text, match.end() - 1)
+        if args:
+            _add_navigation_expr(text, args[0], add)
+    for match in re.finditer(r"\bwindow\.location(?:\.href)?\s*=", text, re.I):
+        _add_navigation_expr(text, _assignment_value(text, match.end()), add)
+    for match in re.finditer(r"\bwindow\.location\.(?:assign|replace)\s*\(", text, re.I):
+        args = _call_args(text, match.end() - 1)
+        if args:
+            _add_navigation_expr(text, args[0], add)
+
+
 def _component_refs(code_text):
     """Raw component and file references in a function or file, including cfswitch branches."""
     text = _without_comments(code_text)
@@ -1143,7 +1338,7 @@ def _component_refs(code_text):
         for match in re.finditer(pattern, text, re.I):
             add(match.group(1), True)
 
-    for match in re.finditer(r'<(cf(?:object|invoke|include|module))\b', text, re.I):
+    for match in re.finditer(r'<(cf(?:object|invoke|include|module)|form|cflocation)\b', text, re.I):
         end = _tag_end(text, match.start())
         attrs = text[match.start():end]
         kind = match.group(1).lower()
@@ -1157,6 +1352,10 @@ def _component_refs(code_text):
             add(_attr(attrs, "template"), True)
         elif kind == "cfmodule":
             add(_attr(attrs, "template") or _attr(attrs, "name"), True)
+        elif kind == "form":
+            add(_attr(attrs, "action"), True)
+        elif kind == "cflocation":
+            add(_attr(attrs, "url"), True)
 
     for match in re.finditer(
         r'\bcreateObject\s*\(\s*["\']component["\']\s*,\s*([^)]*)\)',
@@ -1191,6 +1390,7 @@ def _component_refs(code_text):
     for prefix in prefixes:
         for name in simple_cases:
             add(prefix + name, True, False)
+    _add_window_navigation(text, add)
     return refs
 
 

@@ -2,8 +2,7 @@ import sys
 import traceback
 from pathlib import Path
 from cf_parser import parse_cf_file
-from cf_deps import collect_recursive_dependencies
-from publish_to_confluence import function_trees_markdown
+from publish_to_confluence import dependency_rows_from_source, function_trees_markdown, included_files
 import shutil
 
 FENCE = chr(96) * 3
@@ -133,14 +132,10 @@ def process_target(target_path, out_dir=None):
     else:
         out_root = Path(out_dir).resolve()
 
+    code_root = out_root.parent
+    dep_rows = None
     if target.is_file():
-        roots = [target.parent, out_root.parent] + [
-            d for d in out_root.parent.iterdir()
-            if d.is_dir() and d.name not in ("docs", "_upload_batch")
-        ]
-        direct_deps, nested_deps, files = collect_recursive_dependencies(
-            target, search_roots=roots
-        )
+        files, dep_rows = included_files(target, code_root)
     else:
         files = [
             f for f in target.rglob("*")
@@ -171,10 +166,16 @@ def process_target(target_path, out_dir=None):
         if not needs_gen:
             continue
 
-        url_v, form_v, params, funcs, p_story, p_pseudo, j_pseudo, deps = parse_cf_file(f)
+        url_v, form_v, params, funcs, p_story, p_pseudo, j_pseudo, _deps = parse_cf_file(f)
+        if dep_rows is not None and f_res in dep_rows:
+            deps = dep_rows[f_res]
+        else:
+            deps = dependency_rows_from_source(
+                f, f.read_text(encoding="utf-8", errors="ignore"), code_root
+            )
         function_trees = None
         if f.suffix.lower() == ".cfc":
-            function_trees = function_trees_markdown(f, out_root.parent)
+            function_trees = function_trees_markdown(f, code_root)
         md = to_markdown(
             f, url_v, form_v, params, funcs, p_story, p_pseudo, j_pseudo, deps, function_trees
         )
