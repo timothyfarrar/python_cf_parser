@@ -3,6 +3,7 @@ import traceback
 from pathlib import Path
 from cf_parser import parse_cf_file
 from cf_deps import collect_recursive_dependencies
+from publish_to_confluence import function_trees_markdown
 import shutil
 
 FENCE = chr(96) * 3
@@ -19,7 +20,7 @@ def render_function_markdown(func):
     # Add arguments, description, or code snippet here...
     return "\n".join(md_lines)
 
-def to_markdown(file_path, url_vars, form_vars, cfparams, functions, page_story, page_pseudo, js_pseudo, deps):
+def to_markdown(file_path, url_vars, form_vars, cfparams, functions, page_story, page_pseudo, js_pseudo, deps, function_trees=None):
 
     file_name = Path(file_path).name
     lines = [f"# `{file_name}`\n"]
@@ -90,6 +91,12 @@ def to_markdown(file_path, url_vars, form_vars, cfparams, functions, page_story,
             lines.append(f"{FENCE}text")
             lines.append(fn["pseudocode"])
             lines.append(f"{FENCE}\n")
+            tree = (function_trees or {}).get(fn["name"])
+            if tree:
+                lines.append("**Dependency tree:**")
+                lines.append(f"{FENCE}text")
+                lines.append(tree)
+                lines.append(f"{FENCE}\n")
     else:
         lines.append("_No functions defined in this file._\n")
 
@@ -165,7 +172,12 @@ def process_target(target_path, out_dir=None):
             continue
 
         url_v, form_v, params, funcs, p_story, p_pseudo, j_pseudo, deps = parse_cf_file(f)
-        md = to_markdown(f, url_v, form_v, params, funcs, p_story, p_pseudo, j_pseudo, deps)
+        function_trees = None
+        if f.suffix.lower() == ".cfc":
+            function_trees = function_trees_markdown(f, out_root.parent)
+        md = to_markdown(
+            f, url_v, form_v, params, funcs, p_story, p_pseudo, j_pseudo, deps, function_trees
+        )
         out_file.parent.mkdir(parents=True, exist_ok=True)
         out_file.write_text(md.replace("\r\n", "\n").replace("\r", "\n"), encoding="utf-8", newline="\n")
         generated_docs.append(out_file)

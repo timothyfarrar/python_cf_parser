@@ -1,16 +1,28 @@
+from __future__ import annotations
+
 import sys
 import os
 import re
 import html
 import subprocess
-import requests
-import markdown
 import argparse
 from pathlib import Path
-import truststore
 import difflib
 from cf_deps import resolve_cf_target
-truststore.inject_into_ssl()
+
+try:
+    import requests
+except ImportError:
+    requests = None
+try:
+    import markdown
+except ImportError:
+    markdown = None
+try:
+    import truststore
+    truststore.inject_into_ssl()
+except ImportError:
+    pass
 
 # ================= CONFIGURATION =================
 CONFLUENCE_BASE_URL = "https://orhpkb.atlassian.net/wiki"
@@ -148,7 +160,7 @@ def extract_file_dependencies(md_text: str, current_page_title: str) -> list[str
     return sorted(deps)
 
 
-def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=None, root_label=None) -> tuple[str, str]:
+def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=None, root_label=None, as_tokens=False) -> tuple[str, str]:
     """Builds a recursive ASCII preview and Confluence XHTML task list starting from target_path."""
     code_root = Path(code_root).resolve()
     target_path = Path(target_path).resolve()
@@ -202,13 +214,19 @@ def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=N
     def render_node(page_title: str, depth: int, path_stack: set[str], display_name=None):
         nonlocal task_counter
         shown = display_name or page_title
+        if as_tokens and not display_name:
+            ascii_shown = "[[dep:{}]]".format(page_title)
+        else:
+            ascii_shown = shown
         xhtml_indent = "&nbsp;" * (depth * 6)
         xhtml_branch = "&#8627; " if depth > 0 else ""
         ascii_prefix = ("    " * depth) + ("└── " if depth > 0 else "")
-        link = make_confluence_link(page_title, display_text=shown)
+        if not as_tokens:
+            ascii_prefix += "[ ] "
+        link = make_confluence_link(page_title, display_text=page_title if as_tokens else shown)
 
         if page_title in path_stack:
-            ascii_lines.append(f"{ascii_prefix}[ ] {shown} (circular reference)")
+            ascii_lines.append("{}{} (circular reference)".format(ascii_prefix, ascii_shown))
             xhtml_lines.append(
                 f"<ac:task><ac:task-id>{task_counter}</ac:task-id>"
                 f"<ac:task-status>incomplete</ac:task-status>"
@@ -217,7 +235,7 @@ def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=N
             task_counter += 1
             return
 
-        ascii_lines.append(f"{ascii_prefix}[ ] {shown}")
+        ascii_lines.append("{}{}".format(ascii_prefix, ascii_shown))
         xhtml_lines.append(
             f"<ac:task><ac:task-id>{task_counter}</ac:task-id>"
             f"<ac:task-status>incomplete</ac:task-status>"
@@ -232,6 +250,53 @@ def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=N
     render_node(root_title, 0, set(), root_label)
     xhtml_lines.append("</ac:task-list>")
     return "\n".join(ascii_lines), "\n".join(xhtml_lines)
+
+
+def function_trees_markdown(source_path, code_root):
+    """ASCII dependency tree for every function in a CFC, with [[dep:path]] link tokens."""
+    source_path = Path(source_path).resolve()
+    code_root = Path(code_root).resolve()
+    text = source_path.read_text(encoding="utf-8", errors="ignore")
+    try:
+        rel = source_path.relative_to(code_root).as_posix()
+    except ValueError:
+        rel = source_path.name
+    trees = {}
+    for fn in functions_in(text):
+        name = fn["name"]
+        if name in trees:
+            continue
+        label = "[[dep:{}]] :: {}".format(rel, name)
+        ascii_tree, _ = build_code_dependency_tree(
+            code_root,
+            source_path,
+            root_source=function_dependency_source(text, fn),
+            root_label=label,
+            as_tokens=True,
+        )
+        trees[name] = ascii_tree
+    return trees
+
+
+def linkify_dep_tokens(text):
+    """Pass 2: turn [[dep:path]] markers into Confluence page links."""
+    def repl(match):
+        raw = match.group(1).strip()
+        target = None
+        if raw in page_title_map:
+            target = page_title_map[raw]
+        else:
+            for title in page_title_map.values():
+                if title == raw:
+                    target = title
+                    break
+        if not target:
+            target = resolve_component_page(raw)
+        if not target:
+            return raw
+        return make_confluence_link(target, display_text=raw)
+
+    return re.sub(r"\[\[dep:([^\]]+)\]\]", repl, text)
 
 def linkify_code_block(code_text: str, current_page_title: str) -> str:
     """Escapes code and injects <ac:link> tags for CFML, CFScript, Custom Tags, and JS."""
@@ -363,6 +428,7 @@ def linkify_code_block(code_text: str, current_page_title: str) -> str:
         return m.group(0)
 
     escaped = re.sub(r'(?<![.\w])([a-zA-Z0-9_]+)\s*\(', repl_bare_call, escaped)
+    escaped = linkify_dep_tokens(escaped)
 
     return f'<pre style="background:#f4f5f7;padding:12px;border-radius:4px;overflow-x:auto;"><code>{escaped}</code></pre>'
 
@@ -400,6 +466,8 @@ def markdown_to_confluence_xhtml(md_text: str, current_page_title: str) -> str:
         linked_pre = linkify_code_block(raw_code, current_page_title)
         body_html = body_html.replace(f"<p>@@CODEBLOCK_{idx}@@</p>", linked_pre)
         body_html = body_html.replace(f"@@CODEBLOCK_{idx}@@", linked_pre)
+
+    body_html = linkify_dep_tokens(body_html)
 
     # Prepend Table of Contents macro
     toc_macro = '<ac:structured-macro ac:name="toc" /><hr />'
