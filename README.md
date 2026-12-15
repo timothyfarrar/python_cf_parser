@@ -54,9 +54,17 @@ Relative `cfinclude` files are read in, so a query that lives in an include stil
 
 On a `.cfc`, public functions become their own endpoints. On a `.cfm`, only `access="remote"` functions do. Private functions are skipped.
 
-## VS Code task
+## VS Code tasks
 
-The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The argument after `${file}` is the output folder. Change `${workspaceFolder}/docs` to the folder you want. **Infer API endpoints** writes `<filename>.api.md` there. **Infer API endpoints (JSON)** writes `<filename>.api.json` there.
+The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The working directory is `python_cf_parser` so the scripts can import the parser next to them. On Windows the command is `python`.
+
+`${file}` is the file open in the editor. For the API tasks, the next argument is the output folder. Change `${workspaceFolder}/docs` to the folder you want.
+
+**Infer API endpoints** writes `<filename>.api.md` there. **Infer API endpoints (JSON)** writes `<filename>.api.json` there. The terminal prints the path of the file.
+
+Highlight a block and run **This should be an endpoint**. The terminal asks for the HTTP method and path, then adds that endpoint to the same `.api.md` file. That task is `type: process` so quotes and line breaks in the selection stay intact.
+
+Put the cursor inside a function and run **Dependency tree for this function**. It prints the files that function reaches. `--source-dir` is the folder to search for those files. Change `${workspaceFolder}` if the ColdFusion app lives somewhere else.
 
 ```json
 {
@@ -104,43 +112,65 @@ The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.
       },
       "presentation": {
         "reveal": "always",
+        "focus": true,
+        "panel": "dedicated",
+        "clear": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "This should be an endpoint",
+      "type": "process",
+      "command": "python3",
+      "args": [
+        "cf_api.py",
+        "${file}",
+        "${workspaceFolder}/docs",
+        "--as-endpoint",
+        "${selectedText}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/python_cf_parser"
+      },
+      "windows": {
+        "command": "python"
+      },
+      "presentation": {
+        "reveal": "always",
+        "focus": true,
+        "panel": "dedicated",
+        "clear": true
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Dependency tree for this function",
+      "type": "shell",
+      "command": "python3",
+      "args": [
+        "publish_to_confluence.py",
+        "--tree-only",
+        "--source-dir",
+        "${workspaceFolder}",
+        "--root-file",
+        "${file}",
+        "--function-line",
+        "${lineNumber}"
+      ],
+      "options": {
+        "cwd": "${workspaceFolder}/python_cf_parser"
+      },
+      "windows": {
+        "command": "python"
+      },
+      "presentation": {
+        "reveal": "always",
+        "focus": true,
         "panel": "dedicated",
         "clear": true
       },
       "problemMatcher": []
     }
   ]
-}
-```
-
-`${file}` is the file open in the editor. The next argument is the output folder. The markdown task writes `<filename>.api.md` there, and the JSON task writes `<filename>.api.json` there. The working directory is `python_cf_parser` so `cf_api.py` can import the parser next to it. The terminal prints the path of the file.
-
-Highlight a block and run **This should be an endpoint**. The terminal asks for the HTTP method and path, then adds that endpoint to the same `.api.md` file. The task passes the selection straight through, so quotes and line breaks in the ColdFusion stay intact.
-
-```json
-{
-  "label": "This should be an endpoint",
-  "type": "process",
-  "command": "python3",
-  "args": [
-        "cf_api.py",
-        "${file}",
-        "${workspaceFolder}/docs",
-        "--as-endpoint",
-        "${selectedText}"
-  ],
-  "options": {
-    "cwd": "${workspaceFolder}/python_cf_parser"
-  },
-  "windows": {
-    "command": "python"
-  },
-  "presentation": {
-    "reveal": "always",
-    "focus": true,
-    "panel": "dedicated",
-    "clear": true
-  },
-  "problemMatcher": []
 }
 ```
