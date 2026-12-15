@@ -160,49 +160,57 @@ def extract_file_dependencies(md_text: str, current_page_title: str) -> list[str
     return sorted(deps)
 
 
-def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=None, root_label=None, as_tokens=False) -> tuple[str, str]:
-    """Builds a recursive ASCII preview and Confluence XHTML task list starting from target_path."""
+def _load_dependency_index(code_root, target_path):
+    """Index the code tree once and read each file's dependencies at most once."""
     code_root = Path(code_root).resolve()
     target_path = Path(target_path).resolve()
     build_code_index(code_root)
     search_roots = _search_roots(code_root, target_path)
-
     try:
         root_title = target_path.relative_to(code_root).as_posix()
     except ValueError:
         root_title = target_path.name
-
     page_title_map[root_title] = root_title
+    cache = {}
+    loading = set()
 
-    dep_graph: dict[str, list[str]] = {}
-    for rel_path in list(page_title_map.keys()):
-        full_p = code_root / rel_path
-        if full_p.is_file():
-            dep_graph[rel_path] = extract_raw_code_dependencies(
-                full_p.read_text(encoding="utf-8", errors="ignore"),
-                rel_path,
-                current_file=full_p,
+    def file_deps(key):
+        if key in cache:
+            return cache[key]
+        if key in loading:
+            return []
+        loading.add(key)
+        path = _file_for_key(key, code_root, search_roots)
+        if path is None:
+            direct = code_root / key
+            path = direct if direct.is_file() else None
+        if path is None or not path.is_file():
+            cache[key] = []
+        else:
+            cache[key] = extract_raw_code_dependencies(
+                path.read_text(encoding="utf-8", errors="ignore"),
+                key,
+                current_file=path,
                 search_roots=search_roots,
                 code_root=code_root,
             )
-    if root_source is not None:
-        dep_graph[root_title] = extract_raw_code_dependencies(
-            root_source,
-            root_title,
-            current_file=target_path,
-            search_roots=search_roots,
-            code_root=code_root,
-        )
-    elif root_title not in dep_graph:
-        dep_graph[root_title] = extract_raw_code_dependencies(
-            target_path.read_text(encoding="utf-8", errors="ignore"),
-            root_title,
-            current_file=target_path,
-            search_roots=search_roots,
-            code_root=code_root,
-        )
-    _expand_graph(dep_graph, search_roots, code_root)
+        loading.discard(key)
+        return cache[key]
 
+    def direct_deps(source_text):
+        return extract_raw_code_dependencies(
+            source_text,
+            root_title,
+            current_file=target_path,
+            search_roots=search_roots,
+            code_root=code_root,
+        )
+
+    return root_title, file_deps, direct_deps
+
+
+def _render_dependency_lines(root_title, root_deps, file_deps, root_label=None, as_tokens=False):
+    """Render one tree. A file already on the path, or already expanded, is not walked again."""
     task_counter = 1
     ascii_lines = []
     xhtml_lines = [
@@ -210,8 +218,9 @@ def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=N
         "<p>Recursive dependency tree generated from code references. Check off items as reviewed.</p>",
         "<ac:task-list>",
     ]
+    expanded = set()
 
-    def render_node(page_title: str, depth: int, path_stack: set[str], display_name=None):
+    def render_node(page_title, depth, path_stack, display_name=None):
         nonlocal task_counter
         shown = display_name or page_title
         if as_tokens and not display_name:
@@ -224,27 +233,35 @@ def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=N
         if not as_tokens:
             ascii_prefix += "[ ] "
         link = make_confluence_link(page_title, display_text=page_title if as_tokens else shown)
+        circular = page_title in path_stack
 
-        if page_title in path_stack:
+        if circular:
             ascii_lines.append("{}{} (circular reference)".format(ascii_prefix, ascii_shown))
             xhtml_lines.append(
-                f"<ac:task><ac:task-id>{task_counter}</ac:task-id>"
-                f"<ac:task-status>incomplete</ac:task-status>"
-                f"<ac:task-body>{xhtml_indent}{xhtml_branch}{link} <em>(circular reference)</em></ac:task-body></ac:task>"
+                "<ac:task><ac:task-id>{}</ac:task-id>"
+                "<ac:task-status>incomplete</ac:task-status>"
+                "<ac:task-body>{}{}{} <em>(circular reference)</em></ac:task-body></ac:task>".format(
+                    task_counter, xhtml_indent, xhtml_branch, link
+                )
             )
             task_counter += 1
             return
 
         ascii_lines.append("{}{}".format(ascii_prefix, ascii_shown))
         xhtml_lines.append(
-            f"<ac:task><ac:task-id>{task_counter}</ac:task-id>"
-            f"<ac:task-status>incomplete</ac:task-status>"
-            f"<ac:task-body>{xhtml_indent}{xhtml_branch}{link}</ac:task-body></ac:task>"
+            "<ac:task><ac:task-id>{}</ac:task-id>"
+            "<ac:task-status>incomplete</ac:task-status>"
+            "<ac:task-body>{}{}{}</ac:task-body></ac:task>".format(
+                task_counter, xhtml_indent, xhtml_branch, link
+            )
         )
         task_counter += 1
-
+        if page_title in expanded:
+            return
+        expanded.add(page_title)
+        children = root_deps if depth == 0 else file_deps(page_title)
         next_stack = path_stack | {page_title}
-        for child in dep_graph.get(page_title, []):
+        for child in children:
             render_node(child, depth + 1, next_stack)
 
     render_node(root_title, 0, set(), root_label)
@@ -252,26 +269,32 @@ def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=N
     return "\n".join(ascii_lines), "\n".join(xhtml_lines)
 
 
+def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=None, root_label=None, as_tokens=False) -> tuple[str, str]:
+    """Builds a recursive ASCII preview and Confluence XHTML task list starting from target_path."""
+    root_title, file_deps, direct_deps = _load_dependency_index(code_root, target_path)
+    if root_source is None:
+        root_deps = file_deps(root_title)
+    else:
+        root_deps = direct_deps(root_source)
+    return _render_dependency_lines(root_title, root_deps, file_deps, root_label, as_tokens)
+
+
 def function_trees_markdown(source_path, code_root):
-    """ASCII dependency tree for every function in a CFC, with [[dep:path]] link tokens."""
+    """One dependency index per CFC, then a tree for each function."""
     source_path = Path(source_path).resolve()
-    code_root = Path(code_root).resolve()
     text = source_path.read_text(encoding="utf-8", errors="ignore")
-    try:
-        rel = source_path.relative_to(code_root).as_posix()
-    except ValueError:
-        rel = source_path.name
+    root_title, file_deps, direct_deps = _load_dependency_index(code_root, source_path)
     trees = {}
     for fn in functions_in(text):
         name = fn["name"]
         if name in trees:
             continue
-        label = "[[dep:{}]] :: {}".format(rel, name)
-        ascii_tree, _ = build_code_dependency_tree(
-            code_root,
-            source_path,
-            root_source=function_dependency_source(text, fn),
-            root_label=label,
+        label = "[[dep:{}]] :: {}".format(root_title, name)
+        ascii_tree, _ = _render_dependency_lines(
+            root_title,
+            direct_deps(function_dependency_source(text, fn)),
+            file_deps,
+            label,
             as_tokens=True,
         )
         trees[name] = ascii_tree
