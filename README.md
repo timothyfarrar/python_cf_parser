@@ -64,7 +64,7 @@ The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.
 
 Highlight a block and run **This should be an endpoint**. The terminal asks for the HTTP method and path, then adds that endpoint to the same `.api.md` file. That task is `type: process` so quotes and line breaks in the selection stay intact.
 
-Put the cursor inside a function and run **Dependency tree for this function**. It prints the files that function reaches. `--source-dir` is the folder to search for those files. Change `${workspaceFolder}` if the ColdFusion app lives somewhere else.
+**Dependency tree for this function** is the file tree task. It runs the same `publish_to_confluence.py --tree-only --root-file ${file}` command, and adds `--function-line` with `${lineNumber}` so the walk starts at the function under the cursor. Keep any other arguments the file task uses, including `--source-dir`.
 
 ```json
 {
@@ -150,8 +150,6 @@ Put the cursor inside a function and run **Dependency tree for this function**. 
       "args": [
         "publish_to_confluence.py",
         "--tree-only",
-        "--source-dir",
-        "${workspaceFolder}",
         "--root-file",
         "${file}",
         "--function-line",

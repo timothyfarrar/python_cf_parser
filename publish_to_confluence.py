@@ -9,6 +9,7 @@ import argparse
 from pathlib import Path
 import truststore
 import difflib
+from cf_deps import resolve_cf_target
 truststore.inject_into_ssl()
 
 # ================= CONFIGURATION =================
@@ -149,7 +150,10 @@ def extract_file_dependencies(md_text: str, current_page_title: str) -> list[str
 
 def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=None, root_label=None) -> tuple[str, str]:
     """Builds a recursive ASCII preview and Confluence XHTML task list starting from target_path."""
+    code_root = Path(code_root).resolve()
+    target_path = Path(target_path).resolve()
     build_code_index(code_root)
+    search_roots = _search_roots(code_root, target_path)
 
     try:
         root_title = target_path.relative_to(code_root).as_posix()
@@ -163,14 +167,29 @@ def build_code_dependency_tree(code_root: Path, target_path: Path, root_source=N
         full_p = code_root / rel_path
         if full_p.is_file():
             dep_graph[rel_path] = extract_raw_code_dependencies(
-                full_p.read_text(encoding="utf-8", errors="ignore"), rel_path
+                full_p.read_text(encoding="utf-8", errors="ignore"),
+                rel_path,
+                current_file=full_p,
+                search_roots=search_roots,
+                code_root=code_root,
             )
     if root_source is not None:
-        dep_graph[root_title] = extract_raw_code_dependencies(root_source, root_title)
+        dep_graph[root_title] = extract_raw_code_dependencies(
+            root_source,
+            root_title,
+            current_file=target_path,
+            search_roots=search_roots,
+            code_root=code_root,
+        )
     elif root_title not in dep_graph:
         dep_graph[root_title] = extract_raw_code_dependencies(
-            target_path.read_text(encoding="utf-8", errors="ignore"), root_title
+            target_path.read_text(encoding="utf-8", errors="ignore"),
+            root_title,
+            current_file=target_path,
+            search_roots=search_roots,
+            code_root=code_root,
         )
+    _expand_graph(dep_graph, search_roots, code_root)
 
     task_counter = 1
     ascii_lines = []
@@ -635,27 +654,41 @@ def functions_in(text):
     """Tag and script functions, with body offsets into the original file text."""
     found = []
     stack = []
-    for match in re.finditer(r"<(/?)cffunction\b([^>]*)>", text, re.I):
-        if match.group(1):
-            if not stack:
-                continue
-            start, name, body_start = stack.pop()
-            found.append({
-                "name": name,
-                "start": start,
-                "end": match.end(),
-                "body_start": body_start,
-                "body_end": match.start(),
-            })
+    mask = _skipped_mask(text)
+    lower = text.lower()
+    i = 0
+    while i < len(text):
+        if mask[i]:
+            i += 1
             continue
-        name_match = re.search(r'\bname\s*=\s*["\']([^"\']+)["\']', match.group(2), re.I)
-        stack.append((match.start(), name_match.group(1) if name_match else "unnamed", match.end()))
+        if lower.startswith("<cffunction", i) and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_")):
+            end = _tag_end(text, i)
+            name_match = re.search(r'\bname\s*=\s*["\']([^"\']+)["\']', text[i:end], re.I)
+            stack.append((i, name_match.group(1) if name_match else "unnamed", end))
+            i = max(end, i + 1)
+            continue
+        if lower.startswith("</cffunction", i):
+            end = _tag_end(text, i)
+            if stack:
+                start, name, body_start = stack.pop()
+                found.append({
+                    "name": name,
+                    "start": start,
+                    "end": end,
+                    "body_start": body_start,
+                    "body_end": i,
+                })
+            i = max(end, i + 1)
+            continue
+        i += 1
 
     script_fn = re.compile(
         r"(?:(?:public|private|remote|package)\s+)?(?:[A-Za-z_][\w.]*\s+)?function\s+([A-Za-z_][\w]*)\s*\([^)]*\)\s*\{",
         re.I,
     )
     for match in script_fn.finditer(text):
+        if mask[match.start()]:
+            continue
         end = _match_brace(text, match.end() - 1)
         found.append({
             "name": match.group(1),
@@ -734,23 +767,359 @@ def build_code_index(code_root: Path):
             symbol_to_page[base_name] = rel_path
             symbol_to_page[Path(base_name).stem] = rel_path
 
-def extract_raw_code_dependencies(code_text: str, current_title: str) -> list[str]:
-    """Scans raw CFML/CFScript/JS source code directly for component and file references."""
-    deps = set()
+def _skipped_mask(text):
+    """Marks comments and quoted strings so tags inside them are ignored."""
+    mask = bytearray(len(text))
+    i = 0
+    while i < len(text):
+        if text.startswith("<!---", i):
+            end = text.find("--->", i + 5)
+            end = len(text) if end < 0 else end + 4
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            end = len(text) if end < 0 else end + 2
+        elif text.startswith("//", i) and not (i > 0 and text[i - 1] == ":"):
+            end = text.find("\n", i)
+            end = len(text) if end < 0 else end
+        elif text[i] in ("'", '"'):
+            quote = text[i]
+            end = i + 1
+            while end < len(text):
+                if text[end] == "\\":
+                    end += 2
+                    continue
+                if text[end] == quote:
+                    if end + 1 < len(text) and text[end + 1] == quote:
+                        end += 2
+                        continue
+                    end += 1
+                    break
+                end += 1
+        else:
+            i += 1
+            continue
+        mask[i:end] = b"\x01" * (end - i)
+        i = max(end, i + 1)
+    return mask
+
+
+def _tag_end(text, start):
+    """Index just after the '>' that closes the tag at start, respecting quotes."""
+    quote = None
+    i = start + 1
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                if i + 1 < len(text) and text[i + 1] == quote:
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == ">":
+            return i + 1
+        i += 1
+    return len(text)
+
+
+def _attr(attrs, name):
+    match = re.search(
+        r'\b%s\s*=\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s>]+))' % re.escape(name),
+        attrs,
+        re.I,
+    )
+    if not match:
+        return ""
+    return next(group for group in match.groups() if group is not None)
+
+
+def _without_comments(text):
+    text = re.sub(r"<!---.*?--->", " ", text, flags=re.S)
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
+    return text
+
+
+def _search_roots(code_root, target_path):
+    """Folders to search when a component path is not a direct file under code_root."""
+    home = Path.home().resolve()
+    roots = [Path(code_root).resolve()]
+    current = Path(target_path).resolve().parent
+    highest = None
+    for _ in range(6):
+        if current == home or current == Path(current.anchor) or len(current.parts) < 3:
+            break
+        if (current / ".git").is_dir():
+            highest = current
+            break
+        if _dir_has_cf(current):
+            highest = current
+        if current.parent == current:
+            break
+        current = current.parent
+    if highest and highest not in roots:
+        roots.append(highest)
+    parent = Path(target_path).resolve().parent
+    if parent not in roots:
+        roots.append(parent)
+    return roots
+
+
+def _dir_has_cf(directory):
+    if any(directory.glob("*.cfc")) or any(directory.glob("*.cfm")) or any(directory.glob("*.cfml")):
+        return True
+    try:
+        children = list(directory.iterdir())
+    except OSError:
+        return False
+    for child in children:
+        if child.is_dir() and not child.name.startswith("."):
+            if any(child.glob("*.cfc")) or any(child.glob("*.cfm")) or any(child.glob("*.cfml")):
+                return True
+    return False
+
+
+def _looks_like_path(raw):
+    raw = (raw or "").strip()
+    if not raw or "#" in raw or " " in raw or any(ch in raw for ch in "(){}[]"):
+        return False
+    lower = raw.lower()
+    if lower.startswith(("http://", "https://", "//")):
+        return False
+    if raw.endswith((".", "/", "\\")):
+        return False
+    return "/" in raw or "\\" in raw or "." in raw
+
+
+def _path_candidates(value):
+    value = (value or "").strip()
+    if not value or "#" in value:
+        pieces = []
+    else:
+        pieces = [value]
+    if "," in value or "|" in value:
+        pieces = [part.strip() for part in re.split(r"[,|]", value)]
+    found = []
+    for part in pieces:
+        if _looks_like_path(part) or re.fullmatch(r"[A-Za-z_][\w]*", part or ""):
+            if part and "#" not in part and " " not in part:
+                found.append(part)
+    return found
+
+
+def _graph_key(found, code_root):
+    found = Path(found).resolve()
+    try:
+        return found.relative_to(Path(code_root).resolve()).as_posix()
+    except ValueError:
+        return found.as_posix()
+
+
+def _indexed_path(raw):
+    clean = (raw or "").strip().strip("/\\")
+    if not clean or "#" in clean:
+        return None
+    if "." in clean and not clean.lower().endswith((".cfc", ".cfm", ".cfml", ".js", ".css", ".html", ".htm")):
+        suffix = clean.replace(".", "/").lower() + ".cfc"
+    else:
+        suffix = clean.replace("\\", "/").lower()
+    hits = []
+    for rel in page_title_map:
+        norm = rel.replace("\\", "/").lower()
+        if norm == suffix or norm.endswith("/" + suffix):
+            hits.append(rel)
+    if hits:
+        return sorted(hits)[0]
+    return None
+
+
+def _resolve_key(raw, current_file, search_roots, code_root, allow_short):
+    indexed = _indexed_path(raw)
+    if indexed:
+        return indexed
+    found = None
+    if current_file is not None and search_roots:
+        found = resolve_cf_target(raw, current_file, search_roots)
+    if found is not None:
+        return _graph_key(found, code_root)
+    if not allow_short:
+        return None
+    stem = raw.strip().split(".")[-1].lower()
+    if stem in ("result", "data", "name", "value", "type", "text", "item", "list", "query", "form", "url"):
+        return None
+    title = resolve_component_page(raw)
+    if title:
+        return title
+    return None
+
+
+def _switch_blocks(text):
+    mask = _skipped_mask(text)
+    lower = text.lower()
+    stack = []
+    blocks = []
+    i = 0
+    while i < len(text):
+        if mask[i]:
+            i += 1
+            continue
+        if lower.startswith("<cfswitch", i) and (i == 0 or text[i - 1] != "<"):
+            end = _tag_end(text, i)
+            stack.append(end)
+            i = max(end, i + 1)
+            continue
+        if lower.startswith("</cfswitch", i) and stack:
+            start = stack.pop()
+            if not stack:
+                blocks.append(text[start:i])
+            i = max(_tag_end(text, i), i + 1)
+            continue
+        i += 1
+    return blocks
+
+
+def _component_refs(code_text):
+    """Raw component and file references in a function or file, including cfswitch branches."""
+    text = _without_comments(code_text)
+    refs = []
+
+    def add(raw, allow_short, keep_missing=True):
+        raw = (raw or "").strip()
+        if raw and "#" not in raw:
+            refs.append((raw, allow_short, keep_missing))
+
     patterns = [
-        r'\b(?:[a-zA-Z0-9_]+\.)*objFactory\.new\s*\(\s*["\']([^"\']+)["\']',
+        r'\b(?:[A-Za-z_][\w]*\.)*objFactory\.(?:new|get)\s*\(\s*["\']([^"\']+)["\']',
         r'\bcreateObject\s*\(\s*["\']component["\']\s*,\s*["\']([^"\']+)["\']',
-        r'\bnew\s+([a-zA-Z0-9_.]+)\s*\(',
-        r'<cf(?:object|invoke)\b[^>]*?\bcomponent\s*=\s*["\']([^"\']+)["\']',
-        r'</?cf_([a-zA-Z0-9_]+)\b',
+        r'\bnew\s+([A-Za-z_][\w.]*)\s*\(',
+        r'\.(?:getBean|getInstance|getComponent)\s*\(\s*["\']([^"\']+)["\']',
+        r'\binclude\s+["\']([^"\']+)["\']',
         r'\b(?:template|src|href)\s*=\s*["\']([^"\']+)["\']',
         r'\b(?:from|require\s*\(|import\s*\()\s*["\']([^"\']+)["\']',
+        r'</?cf_([A-Za-z_][\w]*)\b',
     ]
-    for pat in patterns:
-        for match in re.finditer(pat, code_text, flags=re.IGNORECASE):
-            target = resolve_component_page(match.group(1))
-            if target and target != current_title:
-                deps.add(target)
+    for pattern in patterns:
+        for match in re.finditer(pattern, text, re.I):
+            add(match.group(1), True)
+
+    for match in re.finditer(r'<(cf(?:object|invoke|include|module))\b', text, re.I):
+        end = _tag_end(text, match.start())
+        attrs = text[match.start():end]
+        kind = match.group(1).lower()
+        if kind in ("cfobject", "cfinvoke"):
+            add(_attr(attrs, "component"), True)
+            expr = _attr(attrs, "component")
+            var_match = re.fullmatch(r"#([A-Za-z_][\w.]*)#", expr or "")
+            if var_match:
+                _add_assigned(text, var_match.group(1), add)
+        elif kind == "cfinclude":
+            add(_attr(attrs, "template"), True)
+        elif kind == "cfmodule":
+            add(_attr(attrs, "template") or _attr(attrs, "name"), True)
+
+    for match in re.finditer(
+        r'\bcreateObject\s*\(\s*["\']component["\']\s*,\s*([^)]*)\)',
+        text,
+        re.I,
+    ):
+        expr = match.group(1).strip()
+        literals = re.findall(r'["\']([^"\']*)["\']', expr)
+        if literals and re.fullmatch(r'(?:["\'][^"\']*["\']\s*&\s*)*["\'][^"\']*["\']', expr):
+            add("".join(literals), True)
+        elif re.fullmatch(r"[A-Za-z_][\w.]*", expr):
+            _add_assigned(text, expr, add)
+
+    simple_cases = []
+    for block in _switch_blocks(text):
+        for match in re.finditer(r"<cfcase\b", block, re.I):
+            end = _tag_end(block, match.start())
+            for cand in _path_candidates(_attr(block[match.start():end], "value")):
+                if "." in cand or "/" in cand or "\\" in cand:
+                    add(cand, True)
+                elif re.fullmatch(r"[A-Za-z_][\w]*", cand):
+                    simple_cases.append(cand)
+        for match in re.finditer(r'=\s*["\']([^"\']+)["\']', block):
+            for cand in _path_candidates(match.group(1)):
+                if _looks_like_path(cand):
+                    add(cand, True)
+
+    prefixes = [
+        match.group(1)
+        for match in re.finditer(r'["\']([A-Za-z_][\w.]*\.)["\']\s*&', text)
+    ]
+    for prefix in prefixes:
+        for name in simple_cases:
+            add(prefix + name, True, False)
+    return refs
+
+
+def _add_assigned(text, expr, add):
+    name = expr.split(".")[-1]
+    pattern = r'(?<![\w])%s\s*=\s*["\']([^"\']+)["\']' % re.escape(name)
+    for match in re.finditer(pattern, text, re.I):
+        for cand in _path_candidates(match.group(1)):
+            if _looks_like_path(cand):
+                add(cand, True)
+
+
+def _expand_graph(dep_graph, search_roots, code_root):
+    """Load dependency lists for files discovered outside the initial index."""
+    pending = list(dep_graph.keys())
+    seen = set()
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        for child in dep_graph.get(key, []):
+            if child in dep_graph:
+                pending.append(child)
+                continue
+            path = _file_for_key(child, code_root, search_roots)
+            if path is None:
+                dep_graph[child] = []
+            else:
+                dep_graph[child] = extract_raw_code_dependencies(
+                    path.read_text(encoding="utf-8", errors="ignore"),
+                    child,
+                    current_file=path,
+                    search_roots=search_roots,
+                    code_root=code_root,
+                )
+            pending.append(child)
+
+
+def _file_for_key(key, code_root, search_roots):
+    candidate = Path(key)
+    if candidate.is_file():
+        return candidate
+    for root in [code_root, *search_roots]:
+        found = Path(root) / key
+        if found.is_file():
+            return found
+    return None
+
+
+def extract_raw_code_dependencies(code_text, current_title, current_file=None, search_roots=None, code_root=None):
+    """Scans CFML/CFScript for component and file references, including cfswitch branches."""
+    if code_root is None:
+        code_root = Path(".").resolve()
+    if search_roots is None:
+        search_roots = [Path(code_root)]
+    deps = set()
+    for raw, allow_short, keep_missing in _component_refs(code_text):
+        if raw.lower().startswith("cf_"):
+            raw = raw[3:] + ".cfm"
+        key = _resolve_key(raw, current_file, search_roots, code_root, allow_short)
+        if not key and keep_missing and _looks_like_path(raw):
+            key = raw
+        if key and key != current_title:
+            deps.add(key)
     return sorted(deps)
 
 if __name__ == "__main__":
