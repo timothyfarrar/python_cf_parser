@@ -2776,46 +2776,20 @@ def analyze_file(path):
     return report
 
 
-def _is_docgen_tree(docs):
-    if not docs.is_dir():
-        return False
-    for path in docs.rglob("*.md"):
-        if path.name.endswith((".cfm.md", ".cfc.md", ".cfml.md")):
-            return True
-    return False
-
-
-def _docgen_api_path(source):
-    """Put the report in the same docs tree cf_docgen.py writes."""
-    target = Path(source).resolve()
-    exact = None
-    outermost = None
-    cursor = target.parent if target.is_file() else target
-    for _ in range(20):
-        docs = cursor / "docs"
-        try:
-            rel = target.relative_to(cursor)
-        except ValueError:
-            rel = Path(target.name)
-        api = docs / rel.parent / (target.stem + ".api.md")
-        sibling = docs / rel.parent / (rel.name + ".md")
-        if sibling.is_file():
-            exact = api
-            break
-        if _is_docgen_tree(docs):
-            outermost = api
-        if (cursor / ".git").exists():
-            break
-        parent = cursor.parent
-        if parent == cursor:
-            break
-        cursor = parent
-    dest = exact or outermost
-    if dest is None:
-        base = target.parent if target.is_file() else target
-        dest = base / "docs" / (target.stem + ".api.md")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    return dest
+def _api_dest(source, out_dir):
+    """Write <name>.api.md into the folder the task passes in."""
+    source_path = Path(source)
+    text = (out_dir or "").strip()
+    if not text or text in ("\\docs", "/docs"):
+        folder = source_path.resolve().parent / "docs"
+    else:
+        dest = Path(text)
+        if not text.endswith(("/", "\\")) and dest.suffix.lower() == ".md" and not dest.is_dir():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            return dest
+        folder = dest
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / (source_path.stem + ".api.md")
 
 
 def _snippet_plan(snippet, source_name):
@@ -2964,15 +2938,7 @@ def add_highlighted_endpoint(source, snippet, out=None, read_line=None):
 
 
 def markdown_path(source, out=None):
-    source_path = Path(source)
-    if not out:
-        return _docgen_api_path(source_path)
-    dest = Path(out)
-    if out.endswith(("/", "\\")) or dest.is_dir():
-        dest.mkdir(parents=True, exist_ok=True)
-        return dest / (source_path.stem + ".api.md")
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    return dest
+    return _api_dest(source, out)
 
 
 def main(argv):
@@ -3000,13 +2966,15 @@ def main(argv):
     if "--out" in args:
         index = args.index("--out")
         if index + 1 >= len(args):
-            print("Usage: python cf_api.py <file.cfm> [--out file.md] [--stdout] [--json] [--as-endpoint]", flush=True)
+            print("Usage: python cf_api.py <file.cfm> [output_folder] [--stdout] [--json] [--as-endpoint]", flush=True)
             return 1
         out = args[index + 1]
         del args[index:index + 2]
     if not args:
-        print("Usage: python cf_api.py <file.cfm> [--out file.md] [--stdout] [--json] [--as-endpoint]", flush=True)
+        print("Usage: python cf_api.py <file.cfm> [output_folder] [--stdout] [--json] [--as-endpoint]", flush=True)
         return 1
+    if out is None and len(args) >= 2:
+        out = args[1]
     if as_endpoint:
         if not Path(args[0]).is_file():
             print("File not found: {}".format(args[0]), file=sys.stderr, flush=True)

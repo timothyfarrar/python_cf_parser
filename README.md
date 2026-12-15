@@ -12,7 +12,13 @@ From this directory:
 python3 cf_api.py page.cfm
 ```
 
-That writes the report into the same `docs` folder `cf_docgen.py` uses. A file at `admin/edit.cfm` becomes `docs/admin/edit.api.md`, next to the `docs/admin/edit.cfm.md` page doc. `--out report.md` chooses another file, and a directory writes `<name>.api.md` inside it. `--stdout` prints the markdown instead of writing a file. `--json` prints the same report as JSON.
+The second argument is the folder to write into:
+
+```bash
+python3 cf_api.py page.cfm /path/to/output
+```
+
+That writes `page.api.md` in that folder. Leave it off, or pass `/docs` or `\docs`, and the file goes in a `docs` folder next to `page.cfm`. `--out report.md` writes one named file. `--stdout` prints the markdown instead of writing a file. `--json` prints the same report as JSON.
 
 On Windows, use `python` in place of `python3`.
 
@@ -50,7 +56,7 @@ On a `.cfc`, public functions become their own endpoints. On a `.cfm`, only `acc
 
 ## VS Code task
 
-The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. **Infer API endpoints** writes `<filename>.api.md` into the same `docs` folder the other generator uses.
+The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.cfc` and run **Tasks: Run Task** from the Command Palette. The argument after `${file}` is the output folder. Change `${workspaceFolder}/docs` to the folder you want. **Infer API endpoints** writes `<filename>.api.md` there.
 
 ```json
 {
@@ -62,7 +68,8 @@ The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.
       "command": "python3",
       "args": [
         "cf_api.py",
-        "${file}"
+        "${file}",
+        "${workspaceFolder}/docs"
       ],
       "options": {
         "cwd": "${workspaceFolder}/python_cf_parser"
@@ -105,7 +112,7 @@ The tasks are in `.vscode/tasks.json` at the workspace root. Open a `.cfm` or `.
 }
 ```
 
-`${file}` is the file open in the editor. The working directory is `python_cf_parser` so `cf_api.py` can import the parser next to it. The terminal prints the path of the markdown file. Open that file to read the endpoints.
+`${file}` is the file open in the editor. The next argument is the output folder, so both tasks write `<filename>.api.md` there. The working directory is `python_cf_parser` so `cf_api.py` can import the parser next to it. The terminal prints the path of the markdown file.
 
 Highlight a block and run **This should be an endpoint**. The terminal asks for the HTTP method and path, then adds that endpoint to the same `.api.md` file. The task passes the selection straight through, so quotes and line breaks in the ColdFusion stay intact.
 
@@ -115,10 +122,11 @@ Highlight a block and run **This should be an endpoint**. The terminal asks for 
   "type": "process",
   "command": "python3",
   "args": [
-    "cf_api.py",
-    "${file}",
-    "--as-endpoint",
-    "${selectedText}"
+        "cf_api.py",
+        "${file}",
+        "${workspaceFolder}/docs",
+        "--as-endpoint",
+        "${selectedText}"
   ],
   "options": {
     "cwd": "${workspaceFolder}/python_cf_parser"
