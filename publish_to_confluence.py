@@ -957,7 +957,53 @@ def function_dependency_source(text, fn):
                     walk(other)
 
     walk(fn)
+    header = _copy_cfimports(text)
+    body = "\n".join(chunks)
+    if header:
+        return header + "\n" + body
+    return body
+
+
+def _copy_cfimports(text):
+    """cfimport tags from the whole file, so a function tree can resolve prefix:tag names."""
+    mask = _skipped_mask(text)
+    chunks = []
+    for match in re.finditer(r"<cfimport\b", text, re.I):
+        if mask[match.start()]:
+            continue
+        chunks.append(text[match.start():_tag_end(text, match.start())])
+    for match in re.finditer(r"\bcfimport\s*\(", text, re.I):
+        if mask[match.start()]:
+            continue
+        end = _call_end(text, match.end() - 1)
+        chunks.append(text[match.start():end])
     return "\n".join(chunks)
+
+
+def _call_end(text, open_paren):
+    quote = None
+    depth = 0
+    i = open_paren
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            if ch == quote:
+                if i + 1 < len(text) and text[i + 1] == quote:
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return len(text)
 
 
 def build_code_index(code_root: Path):
@@ -1391,7 +1437,59 @@ def _component_refs(code_text):
         for name in simple_cases:
             add(prefix + name, True, False)
     _add_window_navigation(text, add)
+    _add_prefix_custom_tags(text, add)
     return refs
+
+
+def _script_named_arg(args, name):
+    match = re.search(
+        r'\b%s\s*(?:=|:)\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s,)]+))' % re.escape(name),
+        args,
+        re.I,
+    )
+    if not match:
+        return ""
+    return next(group for group in match.groups() if group is not None)
+
+
+def _cfimport_taglibs(text):
+    """prefix -> tag library directory, from cfimport in this source."""
+    libraries = {}
+    mask = _skipped_mask(text)
+    for match in re.finditer(r"<cfimport\b", text, re.I):
+        if mask[match.start()]:
+            continue
+        attrs = text[match.start():_tag_end(text, match.start())]
+        prefix = _attr(attrs, "prefix").strip()
+        taglib = _attr(attrs, "taglib").strip()
+        if prefix and taglib and "#" not in prefix and "#" not in taglib:
+            libraries[prefix.lower()] = taglib
+    for match in re.finditer(r"\bcfimport\s*\(", text, re.I):
+        if mask[match.start()]:
+            continue
+        end = _call_end(text, match.end() - 1)
+        args = text[match.end():end - 1]
+        prefix = _script_named_arg(args, "prefix").strip()
+        taglib = _script_named_arg(args, "taglib").strip().strip("\"'")
+        if prefix and taglib and "#" not in prefix and "#" not in taglib:
+            libraries[prefix.lower()] = taglib
+    return libraries
+
+
+def _add_prefix_custom_tags(text, add):
+    """<prefix:customTag> from a cfimport tag library. <cf_customTag> is handled separately."""
+    libraries = _cfimport_taglibs(text)
+    if not libraries:
+        return
+    mask = _skipped_mask(text)
+    for match in re.finditer(r"<\s*/?\s*([A-Za-z_][\w]*)\s*:\s*([A-Za-z_][\w]*)\b", text):
+        if mask[match.start()]:
+            continue
+        taglib = libraries.get(match.group(1).lower())
+        if not taglib:
+            continue
+        folder = taglib.replace("\\", "/").rstrip("/")
+        add(folder + "/" + match.group(2) + ".cfm", True)
 
 
 def _add_assigned(text, expr, add):
